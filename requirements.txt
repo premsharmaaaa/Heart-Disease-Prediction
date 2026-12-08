@@ -8,3 +8,6 @@ xgboost
 matplotlib
 seaborn
 google-genai
+reportlab
+matplotlib
+shap

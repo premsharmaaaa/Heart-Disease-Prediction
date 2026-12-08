@@ -1,1115 +1,3092 @@
-import streamlit as st
+import html as html_lib
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+
+import joblib
 import numpy as np
 import pandas as pd
-import joblib
-import random
-import time
-from datetime import datetime
 import plotly.graph_objects as go
-from google import genai
+import streamlit as st
+from sklearn.metrics import (
+    confusion_matrix,
+    matthews_corrcoef,
+    roc_auc_score,
+    roc_curve,
+)
+from sklearn.model_selection import train_test_split
+
+# SHAP is optional; prediction remains available if it is not installed.
+try:
+    import shap
+except Exception:
+    shap = None
+
+# Gemini is optional. The app can still run without it.
+try:
+    from google import genai
+except ImportError:
+    genai = None
+
+# PDF patient report (needs: pip install reportlab matplotlib).
+try:
+    from report_pdf import build_patient_report
+    REPORT_IMPORT_ERROR = None
+except Exception as _report_exc:
+    build_patient_report = None
+    REPORT_IMPORT_ERROR = str(_report_exc)
+
 
 # =========================================================
 # PAGE CONFIG
 # =========================================================
+
 st.set_page_config(
-    page_title="HeartAI | Cardiac Risk Assistant",
+    page_title="HeartAI | Cardiac Risk Assessment Portal",
     page_icon="🫀",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="expanded"
 )
 
+
 # =========================================================
-# PROFESSIONAL UI — REDESIGNED COLOR SYSTEM
+# SETTINGS
 # =========================================================
+
+MODEL_PATH = Path("models/best_model.pkl")
+SCALER_PATH = Path("models/scaler.pkl")
+DATASET_PATH = Path("dataset/heart.csv")
+COMPARISON_PATH = Path("models/model_comparison.json")
+ALL_MODELS_DIR = Path("models/all_models")
+
+# Must match the features (and ORDER) used during model training.
+FEATURES = [
+    "age",
+    "blood_pressure",
+    "cholesterol",
+    "bmi",
+    "glucose_level"
+]
+
+FEATURE_LABELS = ["Age", "Blood pressure", "Cholesterol", "BMI", "Glucose"]
+FEATURE_UNITS = ["years", "mmHg", "mg/dL", "kg/m²", "mg/dL"]
+
+# Settings of the original training script (train_model.py).
+TARGET_COLUMN = "heart_disease"
+TRAINING_TEXT_COLUMNS = [
+    "full_name", "country", "state", "gender", "first_name",
+    "last_name", "hospital", "treatment", "treatment_date"
+]
+TEST_SIZE = 0.2
+RANDOM_STATE = 42
+
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+PAGES = [
+    "Dashboard",
+    "Prediction",
+    "Analytics",
+    "AI Assistant",
+    "Project Team"
+]
+
+# Chart colours (government-portal palette).
+NAVY = "#12315F"
+TEAL = "#138808"      # India-green: class 0 / best model
+RED = "#B91C1C"
+BLUE = "#1F4E9A"
+SAFFRON = "#E8730C"
+INK = "#0F172A"
+MUTED = "#475569"
+GRID = "#E2E8F0"
+
+
+def get_secret(name):
+    """Read a value from Streamlit secrets, then from environment variables."""
+    try:
+        value = st.secrets.get(name, "")
+    except Exception:
+        value = ""
+    return str(value).strip() or os.environ.get(name, "").strip()
+
+
+# =========================================================
+# GOVERNMENT-PORTAL STYLE THEME
+# =========================================================
+
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Manrope:wght@700;800&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700;800&family=Merriweather:wght@700;900&display=swap');
 
-:root{
-    /* Core neutrals */
-    --navy:#070C16;
-    --navy2:#0E1B2E;
-    --navy3:#142842;
-    --card:#FFFFFF;
-    --soft:#F3F7FC;
-    --line:#E2E9F2;
-    --text:#101827;
-    --muted:#64748B;
-
-    /* Brand gradient palette */
-    --teal:#0EA893;
-    --teal-dark:#087F73;
-    --teal-soft:#E4F9F5;
-    --violet:#7C5CFC;
-    --violet-soft:#F1EDFF;
-    --coral:#FF6B6B;
-    --coral-soft:#FFEDED;
-    --blue:#3B82F6;
-    --blue-soft:#EAF2FF;
-    --gold:#F0B429;
-    --gold-soft:#FFF6DF;
-
-    /* Status colors */
-    --green:#0F9D58;
-    --green-soft:#E7FBF0;
-    --amber:#D97706;
-    --amber-soft:#FFF4E0;
-    --red:#E53E3E;
-    --red-soft:#FFECEC;
+:root {
+    color-scheme: light;
+    --primary: #1F4E9A;
+    --primary-dark: #12315F;
+    --navy: #12315F;
+    --saffron: #E8730C;
+    --green: #138808;
+    --bg: #F2F5F9;
+    --surface: #FFFFFF;
+    --text: #0F172A;
+    --muted: #475569;
+    --border: #C9D3E0;
+    --soft: #EEF2F7;
 }
 
-html, body, [class*="css"]{
-    font-family: 'Inter', Arial, sans-serif;
-}
-.stApp{
-    background:
-        radial-gradient(circle at 10% 0%, rgba(124,92,252,.05), transparent 40%),
-        radial-gradient(circle at 90% 10%, rgba(14,168,147,.06), transparent 45%),
-        #F3F7FC;
-    color:var(--text);
-}
-.block-container{
-    max-width:1500px;
-    padding:1.4rem 2.2rem 3rem;
+html, body, [class*="css"] {
+    font-family: 'Noto Sans', Arial, sans-serif;
 }
 
-/* ---------------- Sidebar ---------------- */
-[data-testid="stSidebar"]{
-    background:linear-gradient(180deg,#070C16 0%, #0E1B2E 55%, #0B1830 100%) !important;
-    border-right:1px solid #1D2A40;
-}
-[data-testid="stSidebar"] *{
-    color:#E7EEF8;
-}
-[data-testid="stSidebar"] .stRadio label{
-    border-radius:10px;
-    padding:8px 10px;
-    transition:background .15s ease;
-}
-[data-testid="stSidebar"] .stRadio label:hover{
-    background:linear-gradient(90deg, rgba(14,168,147,.18), rgba(124,92,252,.10));
-}
-.sidebar-brand{
-    text-align:center;
-    padding:16px 4px 20px;
-    border-bottom:1px solid #24324A;
-    margin-bottom:22px;
-}
-.brand-heart{
-    font-size:44px;
-    line-height:1;
-    filter:drop-shadow(0 0 14px rgba(14,168,147,.55));
-}
-.brand-name{
-    background:linear-gradient(90deg,#5CE6D0,#9C8CFF);
-    -webkit-background-clip:text;
-    -webkit-text-fill-color:transparent;
-    background-clip:text;
-    font-size:23px;
-    font-weight:900;
-    margin-top:9px;
-    letter-spacing:.3px;
-}
-.brand-sub{
-    color:#8CA0BC;
-    font-size:11px;
-    letter-spacing:1.6px;
-    margin-top:4px;
-    text-transform:uppercase;
-}
-.side-title{
-    color:#7F93AE;
-    font-size:10px;
-    font-weight:800;
-    letter-spacing:1.4px;
-    text-transform:uppercase;
-    margin:12px 0 8px;
-}
-.status-box{
-    background:linear-gradient(160deg,#111C2F, #0D1729);
-    border:1px solid #24324A;
-    border-radius:14px;
-    padding:13px 14px;
-    margin-top:10px;
-}
-.status-row{
-    display:flex;
-    justify-content:space-between;
-    align-items:center;
-    padding:7px 0;
-    font-size:12px;
-}
-.dot{
-    width:8px;
-    height:8px;
-    display:inline-block;
-    border-radius:50%;
-    margin-right:6px;
-    box-shadow:0 0 8px currentColor;
-}
-.side-footer{
-    color:#7F93AE;
-    text-align:center;
-    font-size:11px;
-    line-height:1.6;
-    margin-top:30px;
+html, body, .stApp, .main,
+[data-testid="stAppViewContainer"],
+[data-testid="stMain"],
+[data-testid="stMainBlockContainer"] {
+    background: var(--bg) !important;
+    color: var(--text) !important;
 }
 
-/* ---------------- General controls ---------------- */
-.stButton > button{
-    background:linear-gradient(135deg, var(--teal) 0%, var(--teal-dark) 100%) !important;
-    color:white !important;
-    border:0 !important;
-    border-radius:12px !important;
-    font-weight:700 !important;
-    min-height:46px;
-    box-shadow:0 8px 20px rgba(8,127,115,.28);
-    transition:transform .15s ease, box-shadow .15s ease;
+header[data-testid="stHeader"] {
+    background: #FFFFFF !important;
+    border-bottom: 3px solid var(--primary-dark);
 }
-.stButton > button:hover{
-    transform:translateY(-2px);
-    box-shadow:0 12px 26px rgba(8,127,115,.36);
+
+header[data-testid="stHeader"] *,
+[data-testid="stToolbar"] * {
+    color: #334155 !important;
+    fill: #334155 !important;
 }
+
+.block-container {
+    max-width: 1400px;
+    padding: 1.2rem 2.2rem 3rem;
+}
+
+h1, h2, h3, h4, h5 {
+    color: var(--text) !important;
+}
+
+[data-testid="stCaptionContainer"],
+[data-testid="stCaptionContainer"] *,
+.stCaption {
+    color: var(--muted) !important;
+    font-size: 13px !important;
+    line-height: 1.6 !important;
+}
+
+/* ---------- Official top bars ---------- */
+.tricolor {
+    height: 6px;
+    background: linear-gradient(90deg,
+        var(--saffron) 0 33.33%, #FFFFFF 33.33% 66.66%, var(--green) 66.66% 100%);
+    border: 1px solid var(--border);
+    border-bottom: 0;
+}
+
+.gov-top {
+    background: var(--primary-dark);
+    color: #DCE6F5 !important;
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 6px 18px;
+    letter-spacing: 0.3px;
+}
+
+.gov-top span { color: #DCE6F5 !important; }
+
+.gov-banner {
+    background: #FFFFFF;
+    border: 1px solid var(--border);
+    border-top: 0;
+    padding: 16px 22px;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    margin-bottom: 0;
+}
+
+.gov-emblem {
+    width: 58px;
+    height: 58px;
+    border: 2px solid var(--primary-dark);
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #F7FAFF;
+    flex: 0 0 auto;
+}
+
+.gov-title {
+    font-family: 'Merriweather', Georgia, serif;
+    font-size: 24px;
+    font-weight: 900;
+    color: var(--primary-dark) !important;
+    line-height: 1.2;
+}
+
+.gov-sub {
+    font-size: 13px;
+    color: var(--muted) !important;
+    margin-top: 3px;
+}
+
+.gov-nav {
+    background: var(--primary);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0;
+    border: 1px solid var(--primary-dark);
+    margin-bottom: 18px;
+}
+
+.gov-nav span {
+    color: #FFFFFF !important;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 9px 18px;
+    border-right: 1px solid rgba(255,255,255,0.22);
+}
+
+.gov-nav span.active {
+    background: var(--saffron);
+    color: #FFFFFF !important;
+}
+
+.gov-ticker {
+    background: #FFF7E8;
+    border: 1px solid #F0D58A;
+    border-left: 5px solid var(--saffron);
+    color: #5E3B05 !important;
+    font-size: 13px;
+    padding: 8px 14px;
+    margin-bottom: 18px;
+}
+
+/* ---------- Sidebar ---------- */
+[data-testid="stSidebar"] {
+    background: var(--primary-dark);
+    border-right: 4px solid var(--saffron);
+}
+
+[data-testid="stSidebar"] * {
+    color: #E6EDF7;
+}
+
+[data-testid="stSidebar"] .stRadio label {
+    padding: 9px 12px;
+    border-radius: 2px;
+    font-size: 14px;
+    font-weight: 500;
+}
+
+[data-testid="stSidebar"] .stRadio label:hover {
+    background: rgba(255, 255, 255, 0.10);
+}
+
+.brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 6px 4px 18px;
+    border-bottom: 1px solid #2F4D7E;
+    margin-bottom: 18px;
+}
+
+.brand-mark {
+    width: 42px;
+    height: 42px;
+    border-radius: 50%;
+    border: 2px solid #FFFFFF;
+    background: #FFFFFF;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.brand-name {
+    font-family: 'Merriweather', Georgia, serif;
+    font-size: 20px;
+    font-weight: 900;
+    color: #FFFFFF !important;
+    line-height: 1.1;
+}
+
+.brand-sub {
+    font-size: 10.5px;
+    letter-spacing: 1.2px;
+    text-transform: uppercase;
+    color: #B7C8E2 !important;
+    margin-top: 3px;
+}
+
+.side-heading {
+    color: #FFC889 !important;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    text-transform: uppercase;
+    margin: 22px 0 8px;
+}
+
+.status-box {
+    background: #0D2650;
+    border: 1px solid #2F4D7E;
+    border-radius: 2px;
+    padding: 6px 14px;
+}
+
+.status-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 8px 0;
+    font-size: 13px;
+    border-bottom: 1px solid #1E3A66;
+}
+
+.status-row:last-child { border-bottom: 0; }
+
+.s-ok { color: #86EFAC !important; font-weight: 700; }
+.s-warn { color: #FCD34D !important; font-weight: 700; }
+.s-off { color: #CBD5E1 !important; font-weight: 600; }
+
+.side-footer {
+    color: #B7C8E2 !important;
+    font-size: 11px;
+    line-height: 1.6;
+    margin-top: 22px;
+}
+
+/* ---------- Page header / sections ---------- */
+.page-header {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 4px solid var(--primary);
+    border-radius: 2px;
+    padding: 20px 24px;
+    margin-bottom: 20px;
+}
+
+.page-header h1 {
+    font-family: 'Merriweather', Georgia, serif;
+    font-size: 24px;
+    font-weight: 900;
+    margin: 0 0 6px;
+    color: var(--primary-dark) !important;
+}
+
+.page-header p {
+    margin: 0;
+    font-size: 14px;
+    line-height: 1.65;
+    color: var(--muted) !important;
+    max-width: 900px;
+}
+
+.section-head {
+    margin: 28px 0 12px;
+    border-bottom: 2px solid var(--primary);
+    padding-bottom: 6px;
+}
+
+.section-head h3 {
+    font-family: 'Merriweather', Georgia, serif;
+    font-size: 17px;
+    font-weight: 700;
+    margin: 0;
+    color: var(--primary-dark) !important;
+}
+
+.section-head p {
+    margin: 4px 0 0;
+    font-size: 13px;
+    color: var(--muted) !important;
+    line-height: 1.6;
+}
+
+/* ---------- Dashboard banner ---------- */
+.hero {
+    background: var(--primary-dark);
+    border-bottom: 5px solid var(--saffron);
+    border-radius: 2px;
+    padding: 28px 32px;
+    margin-bottom: 22px;
+}
+
+.hero .eyebrow {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.3px;
+    text-transform: uppercase;
+    color: #FFC889 !important;
+}
+
+.hero h1 {
+    font-family: 'Merriweather', Georgia, serif;
+    color: #FFFFFF !important;
+    font-size: 28px;
+    line-height: 1.25;
+    font-weight: 900;
+    margin: 10px 0 10px;
+}
+
+.hero p {
+    color: #DCE6F5 !important;
+    font-size: 14px;
+    line-height: 1.7;
+    max-width: 780px;
+    margin: 0;
+}
+
+/* ---------- KPI cards ---------- */
+.kpi {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 3px solid var(--primary);
+    border-radius: 2px;
+    padding: 14px 18px;
+    min-height: 112px;
+}
+
+.kpi-label {
+    color: var(--muted) !important;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+}
+
+.kpi-value {
+    color: var(--primary-dark) !important;
+    font-size: 27px;
+    font-weight: 800;
+    line-height: 1.2;
+    margin-top: 8px;
+    word-break: break-word;
+}
+
+.kpi-value.text { font-size: 17px; line-height: 1.35; margin-top: 10px; }
+.kpi-value.na { color: #64748B !important; font-size: 17px; font-weight: 600; margin-top: 10px; }
+
+.kpi-note {
+    color: var(--muted) !important;
+    font-size: 12px;
+    line-height: 1.5;
+    margin-top: 6px;
+}
+
+/* ---------- Callouts ---------- */
+.callout {
+    border-radius: 2px;
+    padding: 13px 18px;
+    margin: 6px 0 16px;
+    font-size: 14px;
+    line-height: 1.65;
+    border: 1px solid;
+    border-left-width: 5px;
+}
+
+.callout strong { color: inherit !important; }
+
+.callout.info    { background: #EAF2FF; border-color: #A9C6F5; color: #14305F !important; }
+.callout.success { background: #E8F7EF; border-color: #A7DBBF; color: #0F4A2C !important; }
+.callout.warning { background: #FFF6DC; border-color: #F0D58A; color: #5E3B05 !important; }
+.callout.error   { background: #FDEBEB; border-color: #F0B4B4; color: #6B1515 !important; }
+
+/* ---------- Prediction result ---------- */
+.result-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-left: 8px solid var(--accent, #138808);
+    border-radius: 2px;
+    padding: 22px 28px;
+    margin: 8px 0 18px;
+}
+
+.result-eyebrow {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 1.1px;
+    text-transform: uppercase;
+    color: var(--muted) !important;
+}
+
+.result-title {
+    font-family: 'Merriweather', Georgia, serif;
+    font-size: 28px;
+    font-weight: 900;
+    color: var(--text) !important;
+    margin: 8px 0 6px;
+    line-height: 1.2;
+}
+
+.result-sub {
+    font-size: 14px;
+    line-height: 1.65;
+    color: #334155 !important;
+    max-width: 880px;
+}
+
+.badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+
+.badge {
+    display: inline-block;
+    background: var(--soft);
+    border: 1px solid var(--border);
+    color: #1E293B !important;
+    border-radius: 2px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+/* ---------- Status chips ---------- */
+.chip {
+    display: inline-block;
+    border-radius: 2px;
+    padding: 3px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.chip.ok   { background: #DCFCE7; color: #14532D !important; }
+.chip.warn { background: #FEF3C7; color: #78350F !important; }
+.chip.bad  { background: #FEE2E2; color: #7F1D1D !important; }
+.chip.off  { background: #E2E8F0; color: #1E293B !important; }
+
+/* ---------- Tables ---------- */
+.table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    background: var(--surface);
+    margin-bottom: 16px;
+}
+
+.data-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+
+.data-table th {
+    background: var(--primary);
+    color: #FFFFFF !important;
+    text-align: left;
+    font-size: 11.5px;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+    padding: 11px 14px;
+    border-bottom: 1px solid var(--primary-dark);
+    white-space: nowrap;
+}
+
+.data-table td {
+    color: var(--text) !important;
+    padding: 10px 14px;
+    border-bottom: 1px solid #E3E9F1;
+}
+
+.data-table tr:nth-child(even) td { background: #F7F9FC; }
+.data-table tr:last-child td { border-bottom: 0; }
+.data-table td.num, .data-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* ---------- Charts ---------- */
+[data-testid="stPlotlyChart"] {
+    background: #FFFFFF;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    padding: 6px;
+}
+
+/* ---------- Form + inputs ---------- */
+[data-testid="stForm"] {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 4px solid var(--saffron);
+    border-radius: 2px;
+    padding: 20px 24px;
+}
+
+[data-testid="stWidgetLabel"],
+[data-testid="stWidgetLabel"] p,
+[data-testid="stWidgetLabel"] label,
+.stSlider label, .stSelectbox label {
+    color: #1E293B !important;
+    font-weight: 600 !important;
+    font-size: 14px !important;
+    opacity: 1 !important;
+}
+
+[data-testid="stSlider"] * { color: #1E293B !important; }
+
+[data-testid="stSlider"] [data-testid="stThumbValue"],
+[data-testid="stSlider"] [data-testid="stSliderThumbValue"] {
+    color: var(--primary) !important;
+    font-weight: 800 !important;
+}
+
+.stSelectbox [data-baseweb="select"] > div,
 .stTextInput input,
-.stTextArea textarea{
-    background:#FFFFFF !important;
-    color:var(--text) !important;
-    border:1px solid var(--line) !important;
-    border-radius:10px !important;
-}
-.stSelectbox [data-baseweb="select"] > div{
-    background:#FFFFFF !important;
-    color:var(--text) !important;
-    border-color:var(--line) !important;
-    border-radius:10px !important;
-}
-.stSlider [data-baseweb="slider"]{
-    padding-top:5px;
-}
-.stSlider [data-testid="stThumbValue"]{
-    color:var(--teal-dark) !important;
-    font-weight:700 !important;
-}
-div[data-baseweb="slider"] > div > div > div{
-    background:linear-gradient(90deg, var(--teal), var(--violet)) !important;
-}
-h1,h2,h3,h4{
-    color:var(--text) !important;
-}
-.stCaption, small{
-    color:var(--muted) !important;
-}
-hr{
-    border-color:var(--line) !important;
-}
-[data-testid="stProgress"] > div > div{
-    background:linear-gradient(90deg, var(--teal), var(--violet)) !important;
+.stNumberInput input {
+    background: #FFFFFF !important;
+    color: var(--text) !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 2px !important;
 }
 
-/* ---------------- Hero ---------------- */
-.hero{
-    background:linear-gradient(120deg,#070C16 0%, #0E2038 45%, #0A3D38 100%);
-    border-radius:24px;
-    padding:38px 40px;
-    color:white;
-    box-shadow:0 18px 45px rgba(7,12,22,.22);
-    margin-bottom:24px;
-    position:relative;
-    overflow:hidden;
-}
-.hero:after{
-    content:"";
-    position:absolute;
-    width:360px;
-    height:360px;
-    right:-120px;
-    top:-160px;
-    border-radius:50%;
-    background:radial-gradient(circle, rgba(124,92,252,.28), transparent 70%);
-}
-.hero:before{
-    content:"";
-    position:absolute;
-    width:260px;
-    height:260px;
-    left:-90px;
-    bottom:-140px;
-    border-radius:50%;
-    background:radial-gradient(circle, rgba(14,168,147,.30), transparent 70%);
-}
-.hero-badge{
-    display:inline-block;
-    background:rgba(255,255,255,.10);
-    border:1px solid rgba(255,255,255,.18);
-    color:#B9F2E8;
-    border-radius:999px;
-    padding:8px 14px;
-    font-size:11px;
-    font-weight:800;
-    letter-spacing:1.2px;
-    text-transform:uppercase;
-    position:relative;
-}
-.hero h1{
-    color:white !important;
-    font-family:'Manrope', 'Inter', sans-serif;
-    font-size:clamp(30px,4vw,50px);
-    line-height:1.08;
-    margin:18px 0 10px;
-    font-weight:800;
-    position:relative;
-}
-.hero h1 span{
-    background:linear-gradient(90deg,#5CE6D0,#9C8CFF 70%);
-    -webkit-background-clip:text;
-    -webkit-text-fill-color:transparent;
-    background-clip:text;
-}
-.hero p{
-    color:#CBD9EA;
-    max-width:760px;
-    font-size:15.5px;
-    line-height:1.7;
-    margin:0;
-    position:relative;
-}
-.hero-pills{
-    margin-top:24px;
-    display:flex;
-    flex-wrap:wrap;
-    gap:9px;
-    position:relative;
-}
-.pill{
-    padding:8px 13px;
-    border-radius:999px;
-    background:rgba(255,255,255,.08);
-    border:1px solid rgba(255,255,255,.16);
-    color:#EAF4FF;
-    font-size:11.5px;
-    font-weight:700;
-    backdrop-filter:blur(6px);
+.stSelectbox [data-baseweb="select"] * { color: var(--text) !important; }
+
+div[data-baseweb="popover"] ul,
+div[data-baseweb="popover"] li,
+div[data-baseweb="popover"] [role="option"] {
+    background: #FFFFFF !important;
+    color: var(--text) !important;
 }
 
-/* ---------------- Cards ---------------- */
-.card{
-    background:var(--card);
-    border:1px solid var(--line);
-    border-radius:18px;
-    padding:24px;
-    box-shadow:0 6px 20px rgba(15,23,42,.05);
-    margin-bottom:18px;
-    border-top:3px solid transparent;
-    background-image:linear-gradient(#FFFFFF,#FFFFFF), linear-gradient(90deg, var(--teal), var(--violet));
-    background-origin:border-box;
-    background-clip:padding-box, border-box;
-}
-.card-title{
-    color:var(--text);
-    font-size:17.5px;
-    font-weight:800;
-    margin-bottom:4px;
-}
-.card-sub{
-    color:var(--muted);
-    font-size:13px;
-    line-height:1.6;
+/* ---------- Buttons ---------- */
+.stButton > button,
+.stFormSubmitButton > button {
+    width: 100%;
+    background: var(--primary) !important;
+    color: #FFFFFF !important;
+    border: 0 !important;
+    border-bottom: 3px solid var(--primary-dark) !important;
+    border-radius: 2px !important;
+    font-weight: 700 !important;
+    min-height: 44px;
+    white-space: nowrap;
 }
 
-.metric-card{
-    background:linear-gradient(160deg,#FFFFFF, #F8FBFF);
-    border:1px solid var(--line);
-    border-radius:16px;
-    padding:18px;
-    min-height:106px;
-    box-shadow:0 4px 16px rgba(15,23,42,.04);
-    transition:transform .15s ease, box-shadow .15s ease;
-}
-.metric-card:hover{
-    transform:translateY(-3px);
-    box-shadow:0 10px 24px rgba(15,23,42,.09);
-}
-.metric-label{
-    color:var(--muted);
-    font-size:11px;
-    font-weight:800;
-    letter-spacing:.7px;
-    text-transform:uppercase;
-}
-.metric-value{
-    font-size:25px;
-    font-weight:800;
-    margin-top:8px;
-    background:linear-gradient(90deg, var(--navy), var(--teal-dark));
-    -webkit-background-clip:text;
-    -webkit-text-fill-color:transparent;
-    background-clip:text;
-}
-.metric-note{
-    color:var(--muted);
-    font-size:11px;
-    margin-top:4px;
-}
-.tag{
-    display:inline-block;
-    border-radius:8px;
-    padding:5px 10px;
-    font-size:10px;
-    font-weight:800;
-    text-transform:uppercase;
-    letter-spacing:.5px;
-}
-.normal{background:var(--green-soft);color:var(--green);}
-.warn{background:var(--amber-soft);color:var(--amber);}
-.danger{background:var(--red-soft);color:var(--red);}
+.stButton > button *,
+.stFormSubmitButton > button * { color: #FFFFFF !important; }
 
-/* ---------------- Chat ---------------- */
-.chat-header{
-    background:linear-gradient(120deg,#070C16, #142842 60%, #0A3D38);
-    border-radius:18px 18px 0 0;
-    padding:22px 24px;
-    color:white;
-    border:1px solid #1F3048;
-    position:relative;
-    overflow:hidden;
-}
-.chat-header:after{
-    content:"";
-    position:absolute;
-    width:220px;height:220px;
-    right:-80px;top:-100px;
-    border-radius:50%;
-    background:radial-gradient(circle, rgba(124,92,252,.25), transparent 70%);
-}
-.chat-header-title{
-    font-size:20px;
-    font-weight:800;
-    position:relative;
-}
-.chat-header-sub{
-    color:#B7C6DA;
-    font-size:12.5px;
-    margin-top:5px;
-    position:relative;
-}
-[data-testid="stChatMessage"]{
-    border-radius:16px !important;
-    border:1px solid var(--line) !important;
-    background:#FFFFFF !important;
-    color:var(--text) !important;
-    box-shadow:0 3px 12px rgba(15,23,42,.035);
-}
-[data-testid="stChatMessage"] p{
-    color:var(--text) !important;
-    line-height:1.65;
-}
-[data-testid="stChatInput"]{
-    border-color:var(--line) !important;
-    border-radius:0 0 18px 18px !important;
+.stButton > button:hover,
+.stFormSubmitButton > button:hover { background: var(--primary-dark) !important; }
+
+.stDownloadButton > button {
+    background: #FFFFFF !important;
+    color: var(--primary) !important;
+    border: 1px solid var(--primary) !important;
+    border-radius: 2px !important;
+    font-weight: 700 !important;
 }
 
-/* ---------------- Footer ---------------- */
-.footer{
-    background:linear-gradient(120deg,#070C16, #0E1B2E 60%, #0A3D38);
-    color:#AFC0D4;
-    border-radius:18px;
-    padding:26px;
-    text-align:center;
-    margin-top:32px;
-}
-.footer strong{
-    background:linear-gradient(90deg,#5CE6D0,#9C8CFF);
-    -webkit-background-clip:text;
-    -webkit-text-fill-color:transparent;
-    background-clip:text;
-}
-.disclaimer{
-    background:linear-gradient(160deg,#F8FAFC,#F1F6FC);
-    border:1px solid var(--line);
-    border-left:4px solid var(--gold);
-    border-radius:12px;
-    padding:13px 15px;
-    color:#5B6B80;
-    font-size:11.5px;
-    line-height:1.6;
+.stDownloadButton > button * { color: var(--primary) !important; }
+
+/* ---------- Tabs / expanders / spinner ---------- */
+button[data-baseweb="tab"],
+button[data-baseweb="tab"] p {
+    color: var(--muted) !important;
+    font-weight: 600 !important;
+    font-size: 14px !important;
 }
 
-/* ---------------- Project Team ---------------- */
-.team-hero{
-    background:linear-gradient(120deg,#070C16 0%, #142842 55%, #0A3D38 100%);
-    border-radius:22px;
-    padding:30px 34px;
-    color:white;
-    box-shadow:0 14px 34px rgba(7,12,22,.18);
-    margin-bottom:22px;
-    position:relative;
-    overflow:hidden;
-}
-.team-hero:after{
-    content:"";
-    position:absolute;
-    width:260px;height:260px;
-    right:-90px;top:-120px;
-    border-radius:50%;
-    background:radial-gradient(circle, rgba(124,92,252,.25), transparent 70%);
-}
-.team-hero-title{
-    font-family:'Manrope','Inter',sans-serif;
-    font-size:26px;
-    font-weight:800;
-    position:relative;
-}
-.team-hero-sub{
-    color:#CBD9EA;
-    font-size:13.5px;
-    margin-top:6px;
-    max-width:640px;
-    line-height:1.6;
-    position:relative;
-}
-.univ-badge{
-    display:inline-flex;
-    align-items:center;
-    gap:8px;
-    background:rgba(255,255,255,.09);
-    border:1px solid rgba(255,255,255,.16);
-    color:#EAF4FF;
-    border-radius:999px;
-    padding:8px 14px;
-    font-size:12px;
-    font-weight:700;
-    margin-top:16px;
-    position:relative;
-}
-.team-card{
-    background:linear-gradient(160deg,#FFFFFF,#F8FBFF);
-    border:1px solid var(--line);
-    border-radius:18px;
-    padding:26px 22px;
-    text-align:center;
-    box-shadow:0 6px 20px rgba(15,23,42,.05);
-    transition:transform .15s ease, box-shadow .15s ease;
-    height:100%;
-}
-.team-card:hover{
-    transform:translateY(-4px);
-    box-shadow:0 14px 30px rgba(15,23,42,.10);
-}
-.team-avatar{
-    width:74px;
-    height:74px;
-    margin:0 auto 14px;
-    border-radius:50%;
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    font-size:26px;
-    font-weight:800;
-    color:white;
-    background:linear-gradient(135deg, var(--teal), var(--violet));
-    box-shadow:0 8px 18px rgba(124,92,252,.25);
-}
-.team-name{
-    font-size:17px;
-    font-weight:800;
-    color:var(--text);
-}
-.team-roll{
-    display:inline-block;
-    margin-top:6px;
-    background:var(--teal-soft);
-    color:var(--teal-dark);
-    border-radius:999px;
-    padding:4px 12px;
-    font-size:11.5px;
-    font-weight:700;
-    letter-spacing:.3px;
-}
-.team-role{
-    color:var(--muted);
-    font-size:12px;
-    margin-top:10px;
-}
-.guide-card{
-    background:linear-gradient(120deg,#0E1B2E,#142842 60%,#0A3D38);
-    border-radius:18px;
-    padding:26px 24px;
-    color:white;
-    display:flex;
-    align-items:center;
-    gap:18px;
-    box-shadow:0 10px 26px rgba(7,12,22,.18);
-    margin-top:6px;
-}
-.guide-avatar{
-    width:64px;
-    height:64px;
-    min-width:64px;
-    border-radius:50%;
-    display:flex;
-    align-items:center;
-    justify-content:center;
-    font-size:24px;
-    font-weight:800;
-    background:linear-gradient(135deg,#5CE6D0,#9C8CFF);
-    color:#0B1220;
-}
-.guide-label{
-    color:#9FB0C7;
-    font-size:11px;
-    letter-spacing:1.2px;
-    text-transform:uppercase;
-    font-weight:800;
-}
-.guide-name{
-    font-size:19px;
-    font-weight:800;
-    margin-top:4px;
-}
-.guide-role{
-    color:#CBD9EA;
-    font-size:12.5px;
-    margin-top:3px;
+button[data-baseweb="tab"][aria-selected="true"],
+button[data-baseweb="tab"][aria-selected="true"] p { color: var(--primary-dark) !important; }
+
+[data-baseweb="tab-highlight"] { background: var(--saffron) !important; height: 3px !important; }
+[data-baseweb="tab-border"] { background: var(--border) !important; }
+
+[data-testid="stExpander"] {
+    background: #FFFFFF;
+    border: 1px solid var(--border);
+    border-radius: 2px;
 }
 
-/* ---------------- Responsive ---------------- */
-@media(max-width:900px){
-    .block-container{padding:1rem 1rem 2rem;}
-    .hero{padding:28px 22px;}
+[data-testid="stExpander"] summary,
+[data-testid="stExpander"] summary * { color: var(--text) !important; font-weight: 600; }
+
+[data-testid="stSpinner"] * { color: #334155 !important; }
+
+/* ---------- Disclaimer ---------- */
+.disclaimer {
+    background: #FFF8E1;
+    border: 1px solid #EBCF86;
+    border-left: 5px solid var(--saffron);
+    border-radius: 2px;
+    padding: 14px 18px;
+    color: #4A3606 !important;
+    font-size: 13.5px;
+    line-height: 1.7;
+    margin: 22px 0 6px;
+}
+
+.disclaimer strong { color: #3A2A04 !important; }
+
+/* ---------- Chat ---------- */
+[data-testid="stChatMessage"] {
+    background: #FFFFFF !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 2px !important;
+    padding: 12px 16px;
+}
+
+[data-testid="stChatMessage"] p,
+[data-testid="stChatMessage"] li {
+    color: var(--text) !important;
+    font-size: 15px !important;
+    line-height: 1.7 !important;
+}
+
+[data-testid="stBottom"],
+[data-testid="stBottomBlockContainer"] { background: var(--bg) !important; }
+
+div[data-testid="stChatInput"] {
+    background: #FFFFFF !important;
+    border: 1px solid var(--border) !important;
+    border-radius: 2px !important;
+}
+
+div[data-testid="stChatInput"] > div { background: #FFFFFF !important; }
+
+div[data-testid="stChatInput"] textarea {
+    color: var(--text) !important;
+    background: #FFFFFF !important;
+    font-size: 16px !important;
+}
+
+div[data-testid="stChatInput"] textarea::placeholder { color: #64748B !important; }
+
+.codeblock {
+    background: #0F172A;
+    color: #E2E8F0 !important;
+    font-family: Consolas, 'Courier New', monospace;
+    border-radius: 2px;
+    padding: 12px 16px;
+    font-size: 13.5px;
+    margin: 6px 0 14px;
+}
+
+/* ---------- Team ---------- */
+.team-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-top: 4px solid var(--primary);
+    border-radius: 2px;
+    padding: 24px;
+    text-align: center;
+}
+
+.avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: var(--primary-dark);
+    border: 3px solid var(--saffron);
+    color: #FFFFFF !important;
+    font-size: 22px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0 auto 14px;
+}
+
+.team-name { font-size: 17px; font-weight: 800; color: var(--text) !important; }
+.team-roll { font-size: 13px; font-weight: 700; color: var(--primary) !important; margin-top: 4px; }
+.team-role { font-size: 13px; color: var(--muted) !important; margin-top: 6px; }
+
+/* ---------- Footer ---------- */
+.footer {
+    background: var(--primary-dark);
+    border-top: 5px solid var(--saffron);
+    border-radius: 2px;
+    padding: 20px;
+    text-align: center;
+    margin-top: 32px;
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: #C5D3E6 !important;
+}
+
+.footer strong { color: #FFC889 !important; }
+.footer .foot-title {
+    font-family: 'Merriweather', Georgia, serif;
+    font-weight: 900;
+    letter-spacing: 1.2px;
+    color: #FFFFFF !important;
+    margin-bottom: 6px;
+}
+
+@media (max-width: 900px) {
+    .block-container { padding: 1rem 1rem 2rem; }
+    .hero { padding: 22px 20px; }
+    .result-title { font-size: 22px; }
+    .gov-title { font-size: 19px; }
 }
 </style>
 """, unsafe_allow_html=True)
 
+
 # =========================================================
-# API / MODEL HELPERS
+# SMALL UI HELPERS
 # =========================================================
-if "GEMINI_API_KEY" not in st.secrets:
-    st.error("Gemini API key is not configured.")
-    st.info("Add GEMINI_API_KEY to .streamlit/secrets.toml and restart Streamlit.")
-    st.stop()
+
+class Html(str):
+    """Marks a table cell as already-safe HTML."""
+
+
+def esc(value):
+    return html_lib.escape(str(value))
+
+
+def render(markup):
+    """Render HTML. Leading spaces are stripped so Markdown never turns
+    indented HTML into a code block."""
+    cleaned = "\n".join(
+        line.strip() for line in markup.strip().splitlines() if line.strip()
+    )
+    st.markdown(cleaned, unsafe_allow_html=True)
+
+
+def portal_header(active_page):
+    """Official-style top bar, title banner and navigation strip."""
+    nav = "".join(
+        f'<span class="{"active" if p == active_page else ""}">{esc(p)}</span>'
+        for p in PAGES
+    )
+    render(f"""
+    <div class="tricolor"></div>
+    <div class="gov-top">
+        <span>Academic Project Portal &nbsp;|&nbsp; Department of Computer Science</span>
+        <span>CSJM University, Kanpur</span>
+    </div>
+    <div class="gov-banner">
+        <div class="gov-emblem">
+            <svg width="30" height="30" viewBox="0 0 24 24" fill="#B91C1C">
+                <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
+            </svg>
+        </div>
+        <div>
+            <div class="gov-title">HeartAI Cardiac Risk Assessment Portal</div>
+            <div class="gov-sub">Machine-learning based cardiovascular screening &middot; Multi-algorithm comparison &middot; Explainable AI</div>
+        </div>
+    </div>
+    <div class="gov-nav">{nav}</div>
+    """)
+
+
+def page_header(title, description):
+    render(f"""
+    <div class="page-header">
+        <h1>{esc(title)}</h1>
+        <p>{esc(description)}</p>
+    </div>
+    """)
+
+
+def section_head(title, subtitle=""):
+    sub = f"<p>{esc(subtitle)}</p>" if subtitle else ""
+    render(f'<div class="section-head"><h3>{esc(title)}</h3>{sub}</div>')
+
+
+def callout(text, kind="info", title=None):
+    heading = f"<strong>{esc(title)}</strong><br>" if title else ""
+    render(f'<div class="callout {kind}">{heading}{esc(text)}</div>')
+
+
+def chip(text, kind="off"):
+    return Html(f'<span class="chip {kind}">{esc(text)}</span>')
+
+
+def kpi(label, value, note="", kind="number"):
+    """kind: number | text | na"""
+    css = "" if kind == "number" else f" {kind}"
+    render(f"""
+    <div class="kpi">
+        <div class="kpi-label">{esc(label)}</div>
+        <div class="kpi-value{css}">{esc(value)}</div>
+        <div class="kpi-note">{esc(note)}</div>
+    </div>
+    """)
+
+
+def html_table(headers, rows, numeric_columns=()):
+    head = "".join(
+        f'<th class="{"num" if i in numeric_columns else ""}">{esc(h)}</th>'
+        for i, h in enumerate(headers)
+    )
+    body = ""
+    for row in rows:
+        cells = ""
+        for i, value in enumerate(row):
+            content = value if isinstance(value, Html) else esc(value)
+            cls = ' class="num"' if i in numeric_columns else ""
+            cells += f"<td{cls}>{content}</td>"
+        body += f"<tr>{cells}</tr>"
+    render(f"""
+    <div class="table-wrap"><table class="data-table">
+    <thead><tr>{head}</tr></thead><tbody>{body}</tbody>
+    </table></div>
+    """)
+
+
+def disclaimer(text=None):
+    text = text or (
+        "HeartAI is an academic machine-learning project. It is not a "
+        "certified medical device and cannot diagnose heart disease. "
+        "Do not use this result to start, stop, or change medication. "
+        "Seek medical advice for health concerns."
+    )
+    render(f'<div class="disclaimer"><strong>Medical disclaimer:</strong> {esc(text)}</div>')
+
+
+def style_figure(fig, height=340, title=None):
+    """Apply explicit, high-contrast styling to a Plotly figure."""
+    axis = dict(
+        gridcolor=GRID,
+        linecolor="#94A3B8",
+        zerolinecolor="#94A3B8",
+        tickfont=dict(color="#334155", size=12),
+        title_font=dict(color="#1E293B", size=13),
+    )
+    fig.update_layout(
+        template="plotly_white",
+        paper_bgcolor="#FFFFFF",
+        plot_bgcolor="#FFFFFF",
+        height=height,
+        font=dict(color="#1E293B", size=13, family="Noto Sans, Arial, sans-serif"),
+        margin=dict(l=24, r=24, t=64 if title else 24, b=44),
+        legend=dict(
+            font=dict(color="#1E293B", size=12),
+            bgcolor="rgba(255,255,255,0)"
+        ),
+        hoverlabel=dict(bgcolor="#FFFFFF", font=dict(color="#0F172A")),
+    )
+    if title:
+        fig.update_layout(
+            title=dict(
+                text=title,
+                font=dict(color=NAVY, size=16),
+                x=0.0,
+                xanchor="left"
+            )
+        )
+    fig.update_xaxes(**axis)
+    fig.update_yaxes(**axis)
+    return fig
+
+
+def show_chart(fig):
+    # theme=None stops Streamlit from recolouring the chart text.
+    st.plotly_chart(fig, theme=None, config={"displayModeBar": False})
+
+
+def fmt_num(value, digits=4):
+    return "n/a" if value is None else f"{value:.{digits}f}"
+
+
+def fmt_pct(value, digits=1):
+    return "n/a" if value is None else f"{value * 100:.{digits}f}%"
+
+
+def safe_div(numerator, denominator):
+    return None if denominator == 0 else numerator / denominator
+
+
+# =========================================================
+# LOAD MODEL, SCALER AND ALL ALGORITHMS
+# =========================================================
 
 @st.cache_resource
-def load_models():
+def load_model_files():
+    if not MODEL_PATH.exists():
+        return None, None, "models/best_model.pkl was not found."
+
+    if not SCALER_PATH.exists():
+        return None, None, "models/scaler.pkl was not found."
+
     try:
-        model = joblib.load("models/best_model.pkl")
-        scaler = joblib.load("models/scaler.pkl")
-        return model, scaler, None
+        loaded_model = joblib.load(MODEL_PATH)
+        loaded_scaler = joblib.load(SCALER_PATH)
+        return loaded_model, loaded_scaler, None
+
     except Exception as exc:
         return None, None, str(exc)
 
-model, scaler, model_error = load_models()
 
 @st.cache_resource
-def get_gemini_client():
-    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+def load_all_models(signature):
+    """Load every trained algorithm and the comparison table written by
+    train_model.py. `signature` refreshes the cache when the file changes."""
+    if not COMPARISON_PATH.exists():
+        return {}, None
+    try:
+        with open(COMPARISON_PATH) as f:
+            comparison = json.load(f)
+    except Exception:
+        return {}, None
+
+    loaded = {}
+    for row in comparison.get("results", []):
+        path = ALL_MODELS_DIR / row["file"]
+        if path.exists():
+            try:
+                loaded[row["model"]] = joblib.load(path)
+            except Exception:
+                pass
+    return loaded, comparison
+
+
+model, scaler, model_error = load_model_files()
+
+_comparison_stamp = (
+    COMPARISON_PATH.stat().st_mtime if COMPARISON_PATH.exists() else 0
+)
+ALL_MODELS, COMPARISON = load_all_models(_comparison_stamp)
+BEST_NAME = COMPARISON["best_model"] if COMPARISON else None
+
+# Shows "Random Forest" / "XGBoost" etc. instead of the Python class name.
+# If the algorithms have not been compared yet, NO algorithm name is shown
+# (the old code showed the class name of whatever model was saved last).
+MODEL_NAME = BEST_NAME or ("Saved model (not compared yet)" if model is not None else None)
+
+
+def best_row():
+    if not COMPARISON:
+        return None
+    for row in COMPARISON["results"]:
+        if row["model"] == BEST_NAME:
+            return row
+    return None
+
+
+# =========================================================
+# GEMINI CLIENT
+# =========================================================
+
+@st.cache_resource
+def get_gemini_client(api_key):
+    if genai is None:
+        return None
+
+    return genai.Client(api_key=api_key)
+
+
+# =========================================================
+# MODEL HELPERS (do not change the prediction logic)
+# =========================================================
+
+def get_input_columns():
+    """Column names for the model input. IMPORTANT: the ORDER must be
+    identical to training."""
+    names = getattr(scaler, "feature_names_in_", None)
+    if names is not None and len(names) == len(FEATURES):
+        return list(names)
+    return list(FEATURES)
+
+
+def class1_probability(raw_inputs):
+    """Probability of class 1 for raw (unscaled) inputs. Used by SHAP."""
+    raw_inputs = np.asarray(raw_inputs, dtype=float)
+    if raw_inputs.ndim == 1:
+        raw_inputs = raw_inputs.reshape(1, -1)
+    raw_frame = pd.DataFrame(raw_inputs, columns=get_input_columns())
+    scaled_inputs = scaler.transform(raw_frame)
+
+    if hasattr(model, "predict_proba"):
+        probabilities = np.asarray(model.predict_proba(scaled_inputs))
+        classes = list(getattr(model, "classes_", [0, 1]))
+        if 1 in classes:
+            return probabilities[:, classes.index(1)]
+        return probabilities[:, -1]
+
+    return np.asarray(model.predict(scaled_inputs), dtype=float)
+
+
+def predict_all(scaled_input):
+    """Run the same scaled input through every trained algorithm."""
+    rows = []
+    for name, mdl in ALL_MODELS.items():
+        try:
+            pred = int(mdl.predict(scaled_input)[0])
+            prob = None
+            if hasattr(mdl, "predict_proba"):
+                classes = list(mdl.classes_)
+                if 1 in classes:
+                    prob = float(
+                        mdl.predict_proba(scaled_input)[0][classes.index(1)]
+                    )
+            rows.append({"model": name, "prediction": pred, "probability": prob})
+        except Exception:
+            continue
+    return rows
+
+
+def scaler_statistics():
+    """Real training statistics stored inside the saved scaler (or None)."""
+    if scaler is None:
+        return None
+    mean = getattr(scaler, "mean_", None)
+    scale = getattr(scaler, "scale_", None)
+    if mean is None or scale is None or len(mean) != len(FEATURES):
+        return None
+    seen = getattr(scaler, "n_samples_seen_", None)
+    return {
+        "mean": np.asarray(mean, dtype=float),
+        "scale": np.asarray(scale, dtype=float),
+        "samples": int(np.max(seen)) if seen is not None else None,
+    }
+
+
+def compute_shap(values, probability):
+    """SHAP values for the current input (best model).
+
+    Reference profile = the real training mean stored in the saved scaler."""
+    stats = scaler_statistics()
+    if stats is None:
+        raise ValueError(
+            "The saved scaler does not contain training means, so a "
+            "data-based SHAP reference profile is unavailable."
+        )
+
+    reference = stats["mean"].reshape(1, -1)
+    current = np.asarray(values, dtype=float).reshape(1, -1)
+
+    explainer = shap.KernelExplainer(class1_probability, reference)
+    shap_result = explainer.shap_values(current, nsamples=80)
+
+    if isinstance(shap_result, list):
+        shap_array = np.asarray(shap_result[-1], dtype=float)
+    else:
+        shap_array = np.asarray(shap_result, dtype=float)
+
+    if shap_array.ndim == 3:
+        shap_array = shap_array[0, :, -1]
+    elif shap_array.ndim == 2:
+        shap_array = shap_array[0]
+    elif shap_array.ndim != 1:
+        raise ValueError(f"Unexpected SHAP result shape: {shap_array.shape}")
+
+    if len(shap_array) != len(FEATURES):
+        raise ValueError(
+            "SHAP returned a different number of features than the model input."
+        )
+
+    return {
+        "values": [float(v) for v in shap_array],
+        "base": float(np.ravel(explainer.expected_value)[-1]),
+        "output": float(class1_probability(current)[0]),
+        "reference": [float(v) for v in reference[0]],
+    }
+
+
+# =========================================================
+# DATASET + HELD-OUT EVALUATION (real data only)
+# =========================================================
+
+@st.cache_data(show_spinner="Reading dataset and evaluating the saved model...")
+def load_and_evaluate(signature, feature_names, n_features, _model, _scaler):
+    """Load dataset/heart.csv and, if the original train/test split can be
+    verified against the saved scaler, evaluate the saved (best) model on the
+    held-out test split."""
+
+    df = None
+    for encoding in ("utf-8", "latin1"):
+        try:
+            df = pd.read_csv(signature[0], encoding=encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+        except Exception as exc:
+            return {"status": "error", "message": f"Could not read the dataset: {exc}"}
+
+    if df is None:
+        return {"status": "error", "message": "Could not decode the dataset file."}
+
+    if TARGET_COLUMN not in df.columns:
+        return {
+            "status": "error",
+            "message": f"The dataset has no '{TARGET_COLUMN}' column."
+        }
+
+    features = df.drop(
+        columns=[TARGET_COLUMN] + TRAINING_TEXT_COLUMNS, errors="ignore"
+    )
+
+    if feature_names:
+        missing = [c for c in feature_names if c not in features.columns]
+        if missing:
+            return {
+                "status": "error",
+                "message": "Columns used by the model are missing from the "
+                           f"dataset: {missing}"
+            }
+        features = features[list(feature_names)]
+    else:
+        if features.shape[1] != n_features:
+            features = features.select_dtypes("number")
+        if features.shape[1] != n_features:
+            return {
+                "status": "error",
+                "message": "The number of dataset feature columns does not "
+                           "match the number of model inputs."
+            }
+
+    features = features.apply(pd.to_numeric, errors="coerce")
+    target = pd.to_numeric(df[TARGET_COLUMN], errors="coerce")
+
+    if features.isnull().any().any() or target.isnull().any():
+        return {
+            "status": "error",
+            "message": "The dataset contains missing or non-numeric values "
+                       "in the model columns."
+        }
+
+    if not set(target.unique()).issubset({0, 1}):
+        return {
+            "status": "error",
+            "message": f"'{TARGET_COLUMN}' must contain only 0 and 1."
+        }
+
+    target = target.astype(int)
+
+    result = {
+        "status": "ok",
+        "message": "",
+        "X": features,
+        "y": target,
+        "eval": None,
+    }
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        features, target, test_size=TEST_SIZE, random_state=RANDOM_STATE
+    )
+
+    try:
+        seen = int(np.max(np.asarray(_scaler.n_samples_seen_)))
+        verified = (
+            len(X_train) == seen
+            and np.allclose(
+                _scaler.mean_,
+                X_train.mean().to_numpy(dtype=float),
+                rtol=1e-5, atol=1e-8
+            )
+            and np.allclose(
+                _scaler.scale_,
+                X_train.std(ddof=0).to_numpy(dtype=float),
+                rtol=1e-5, atol=1e-8
+            )
+        )
+    except Exception:
+        verified = False
+
+    if not verified:
+        result["eval"] = {
+            "status": "unverified",
+            "message": (
+                "The original train/test split could not be reproduced: the "
+                "statistics stored in the saved scaler do not match this "
+                "dataset split. To avoid reporting misleading numbers, model "
+                "performance is not shown. Re-train the model and evaluate it "
+                "on a held-out test set to obtain verified metrics."
+            ),
+        }
+        return result
+
+    try:
+        test_input = (
+            X_test if getattr(_scaler, "feature_names_in_", None) is not None
+            else X_test.to_numpy()
+        )
+        scaled_test = _scaler.transform(test_input)
+        predicted = np.asarray(_model.predict(scaled_test)).astype(int)
+
+        tn, fp, fn, tp = confusion_matrix(
+            y_test, predicted, labels=[0, 1]
+        ).ravel()
+        tn, fp, fn, tp = int(tn), int(fp), int(fn), int(tp)
+        total = tn + fp + fn + tp
+
+        probability = None
+        if hasattr(_model, "predict_proba"):
+            classes = list(getattr(_model, "classes_", [0, 1]))
+            if 1 in classes:
+                probability = np.asarray(
+                    _model.predict_proba(scaled_test)
+                )[:, classes.index(1)]
+
+        auc = None
+        roc = None
+        if probability is not None:
+            try:
+                auc = float(roc_auc_score(y_test, probability))
+                fpr, tpr, _ = roc_curve(y_test, probability)
+                roc = {"fpr": fpr.tolist(), "tpr": tpr.tolist()}
+            except Exception:
+                auc, roc = None, None
+
+        try:
+            mcc = float(matthews_corrcoef(y_test, predicted))
+        except Exception:
+            mcc = None
+
+        precision = safe_div(tp, tp + fp)
+        recall = safe_div(tp, tp + fn)
+        f1 = safe_div(2 * tp, 2 * tp + fp + fn)
+
+        result["eval"] = {
+            "status": "verified",
+            "message": "",
+            "n_train": int(len(X_train)),
+            "n_test": int(total),
+            "confusion": {"tn": tn, "fp": fp, "fn": fn, "tp": tp},
+            "metrics": {
+                "accuracy": safe_div(tp + tn, total),
+                "precision": precision,
+                "recall": recall,
+                "specificity": safe_div(tn, tn + fp),
+                "f1": f1,
+                "auc": auc,
+                "mcc": mcc,
+                "npv": safe_div(tn, tn + fn),
+            },
+            "roc": roc,
+        }
+
+    except Exception as exc:
+        result["eval"] = {
+            "status": "error",
+            "message": f"The saved model could not be evaluated: {exc}",
+        }
+
+    return result
+
+
+def get_analysis():
+    """Cached dataset bundle + evaluation, or a status dict."""
+    if model is None or scaler is None:
+        return {"status": "no_model", "message": "Model or scaler not loaded."}
+
+    if not DATASET_PATH.exists():
+        return {"status": "missing", "message": "dataset/heart.csv was not found."}
+
+    signature = (
+        str(DATASET_PATH),
+        DATASET_PATH.stat().st_mtime,
+        MODEL_PATH.stat().st_mtime,
+        SCALER_PATH.stat().st_mtime,
+    )
+    names = getattr(scaler, "feature_names_in_", None)
+    names = tuple(str(n) for n in names) if names is not None else None
+    n_features = int(getattr(scaler, "n_features_in_", len(FEATURES)))
+
+    return load_and_evaluate(signature, names, n_features, model, scaler)
+
+
+DATA_MISSING_MESSAGE = (
+    "Data not available. Please provide the required dataset "
+    "(dataset/heart.csv) to display this analysis."
+)
+
+
+# =========================================================
+# ALGORITHM COMPARISON (all 9 models)
+# =========================================================
+
+def comparison_figure():
+    rows = sorted(COMPARISON["results"], key=lambda r: r["accuracy"])
+    fig = go.Figure(go.Bar(
+        x=[r["accuracy"] * 100 for r in rows],
+        y=[r["model"] for r in rows],
+        orientation="h",
+        marker_color=BLUE,
+        text=[f"{r['accuracy'] * 100:.2f}%" for r in rows],
+        textposition="outside",
+        cliponaxis=False,
+        textfont=dict(color="#1E293B", size=12),
+        hovertemplate="%{y}: %{x:.2f}%<extra></extra>"
+    ))
+    style_figure(
+        fig, 420,
+        f"Accuracy of all {len(rows)} algorithms (held-out test set)"
+    )
+    lowest = min(r["accuracy"] for r in rows) * 100
+    fig.update_xaxes(
+        range=[max(0, lowest - 10), min(100, 100.5)],
+        ticksuffix="%",
+        title_text="Accuracy"
+    )
+    return fig
+
+
+def metrics_figure():
+    """Grouped bars: precision, recall, F1 for every algorithm."""
+    rows = sorted(COMPARISON["results"], key=lambda r: -r["accuracy"])
+    names = [r["model"] for r in rows]
+    fig = go.Figure()
+    for key, label, color in (
+        ("precision", "Precision", BLUE),
+        ("recall", "Recall", SAFFRON),
+        ("f1", "F1-score", TEAL),
+    ):
+        fig.add_trace(go.Bar(
+            x=names, y=[r[key] * 100 for r in rows],
+            name=label, marker_color=color
+        ))
+    style_figure(fig, 380, "Precision, recall and F1 by algorithm")
+    fig.update_layout(
+        barmode="group",
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.0,
+            xanchor="right", x=1.0,
+            font=dict(color="#1E293B", size=12)
+        )
+    )
+    lowest = min(min(r["precision"], r["recall"], r["f1"]) for r in rows) * 100
+    fig.update_yaxes(range=[max(0, lowest - 10), 100], ticksuffix="%")
+    fig.update_xaxes(tickangle=-30)
+    return fig
+
+
+def render_comparison(show_metric_chart=False):
+    """Chart + table + best-model banner. Used on Dashboard and Analytics."""
+    if not COMPARISON:
+        callout(
+            "Run 'python train_model.py' to create "
+            "models/model_comparison.json and train all algorithms.",
+            "warning",
+            "Algorithm comparison unavailable"
+        )
+        return
+
+    best = best_row()
+    ranked = sorted(COMPARISON["results"], key=lambda r: -r["accuracy"])
+    total = len(ranked)
+    callout(
+        "Step 1: all algorithms were trained on the same data. "
+        "Step 2: each was tested on the same unseen test records. "
+        "Step 3: they were ranked by accuracy (F1 and ROC-AUC break ties). "
+        "Step 4: the top-ranked algorithm is used for the final prediction.",
+        "info",
+        "How the final algorithm is chosen"
+    )
+    if total > 1:
+        runner = ranked[1]
+        margin = (best["accuracy"] - runner["accuracy"]) * 100
+        detail = (
+            f" It leads the runner-up, {runner['model']}, by "
+            f"{margin:.2f} percentage points."
+            if margin > 0 else
+            f" It ties with {runner['model']} on accuracy and wins on the "
+            f"tie-break metrics."
+        )
+    else:
+        detail = ""
+    # The winner is revealed only AFTER the chart and table below.
+    final_text = (
+        f"Out of {total} algorithms, {BEST_NAME} scored the highest accuracy "
+        f"({best['accuracy'] * 100:.2f}%) on the test set.{detail} "
+        f"It is therefore used for the final prediction."
+    )
+
+    show_chart(comparison_figure())
+
+    if show_metric_chart:
+        show_chart(metrics_figure())
+
+    rows = []
+    for rank, r in enumerate(
+        sorted(COMPARISON["results"], key=lambda r: -r["accuracy"]), start=1
+    ):
+        rows.append([
+            str(rank), r["model"], fmt_num(r["accuracy"]),
+            fmt_num(r["precision"]), fmt_num(r["recall"]),
+            fmt_num(r["f1"]), fmt_num(r["auc"])
+        ])
+    html_table(
+        ["Rank", "Algorithm", "Accuracy", "Precision", "Recall", "F1", "ROC-AUC"],
+        rows,
+        numeric_columns=(0, 2, 3, 4, 5, 6)
+    )
+    st.caption(
+        f"All algorithms were trained on the same training split "
+        f"(n = {COMPARISON.get('n_train', 'n/a'):,}) and evaluated on the same "
+        f"held-out test split (n = {COMPARISON.get('n_test', 'n/a'):,}). "
+        "The best algorithm is the one with the highest accuracy, with F1 and "
+        "ROC-AUC used to break ties."
+    )
+
+    callout(final_text, "success", f"Final result: {BEST_NAME} selected")
+
 
 # =========================================================
 # SIDEBAR
 # =========================================================
-with st.sidebar:
-    st.markdown("""
-    <div class="sidebar-brand">
-        <div class="brand-heart">🫀</div>
-        <div class="brand-name">HeartAI</div>
-        <div class="brand-sub">Cardiac Intelligence</div>
-    </div>
-    """, unsafe_allow_html=True)
 
-    st.markdown('<div class="side-title">Workspace</div>', unsafe_allow_html=True)
+with st.sidebar:
+    render("""
+    <div class="brand">
+        <div class="brand-mark">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="#B91C1C">
+                <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>
+            </svg>
+        </div>
+        <div>
+            <div class="brand-name">HeartAI</div>
+            <div class="brand-sub">Cardiac Risk Portal</div>
+        </div>
+    </div>
+    """)
+
+    st.markdown(
+        '<div class="side-heading">Services</div>',
+        unsafe_allow_html=True
+    )
+
     page = st.radio(
         "Navigation",
-        ["🏠 Dashboard", "🔍 Prediction", "📊 Analytics", "💬 AI Assistant", "👥 Project Team"],
-        label_visibility="collapsed",
+        PAGES,
+        label_visibility="collapsed"
     )
 
-    st.markdown('<div class="side-title">System status</div>', unsafe_allow_html=True)
-    model_status = "Online" if model is not None else "Demo mode"
-    model_color = "#35D399" if model is not None else "#F0B429"
+    st.markdown(
+        '<div class="side-heading">System status</div>',
+        unsafe_allow_html=True
+    )
 
-    st.markdown(f"""
+    model_text, model_css = (
+        ("Loaded", "s-ok") if model is not None else ("Unavailable", "s-warn")
+    )
+    algo_text, algo_css = (
+        (f"{len(ALL_MODELS)} loaded", "s-ok") if ALL_MODELS
+        else ("Not trained", "s-warn")
+    )
+    data_text, data_css = (
+        ("Found", "s-ok") if DATASET_PATH.exists() else ("Not found", "s-off")
+    )
+    shap_text, shap_css = (
+        ("Installed", "s-ok") if shap is not None else ("Not installed", "s-off")
+    )
+    if get_secret("GEMINI_API_KEY") and genai is not None:
+        gemini_text, gemini_css = "Ready", "s-ok"
+    else:
+        gemini_text, gemini_css = "Not set up", "s-off"
+
+    render(f"""
     <div class="status-box">
-        <div class="status-row">
-            <span>🤖 ML Model</span>
-            <span><i class="dot" style="background:{model_color};color:{model_color}"></i>{model_status}</span>
-        </div>
-        <div class="status-row">
-            <span>☁️ Gemini</span>
-            <span><i class="dot" style="background:#35D399;color:#35D399"></i>Ready</span>
-        </div>
-        <div class="status-row">
-            <span>📊 Analytics</span>
-            <span><i class="dot" style="background:#7C5CFC;color:#7C5CFC"></i>Active</span>
-        </div>
+        <div class="status-row"><span>Best model</span><span class="{model_css}">{model_text}</span></div>
+        <div class="status-row"><span>Algorithms</span><span class="{algo_css}">{algo_text}</span></div>
+        <div class="status-row"><span>Dataset</span><span class="{data_css}">{data_text}</span></div>
+        <div class="status-row"><span>SHAP</span><span class="{shap_css}">{shap_text}</span></div>
+        <div class="status-row"><span>Gemini</span><span class="{gemini_css}">{gemini_text}</span></div>
     </div>
-    """, unsafe_allow_html=True)
-
-    st.markdown("""
     <div class="side-footer">
         HeartAI is an academic project.<br>
-        AI output is informational, not a diagnosis.
+        Its output is not a medical diagnosis.
     </div>
-    """, unsafe_allow_html=True)
+    """)
+
 
 # =========================================================
-# HERO
+# DASHBOARD
 # =========================================================
-st.markdown("""
-<div class="hero">
-    <div class="hero-badge">AI-Assisted Cardiac Risk Screening</div>
-    <h1>Understand your heart health<br><span>with clarity.</span></h1>
-    <p>
-        HeartAI combines a machine-learning prediction model, visual analytics,
-        and a Gemini-powered health assistant in one clean dashboard.
-    </p>
-    <div class="hero-pills">
-        <span class="pill">⚡ Fast analysis</span>
-        <span class="pill">🧠 Machine learning</span>
-        <span class="pill">📈 Visual analytics</span>
-        <span class="pill">💬 AI assistant</span>
-        <span class="pill">🔒 API key protected</span>
+
+def page_dashboard():
+
+    render("""
+    <div class="hero">
+        <span class="eyebrow">AI-assisted cardiac risk screening</span>
+        <h1>Cardiac Risk Assessment &mdash; Multi-Algorithm Platform</h1>
+        <p>
+            Nine machine-learning algorithms are trained on the same data and
+            compared by accuracy. The best-performing algorithm is selected
+            automatically and used for the final prediction. Every figure on
+            this dashboard comes from your trained models, your saved scaler
+            or your dataset, and is marked as unavailable when it cannot be
+            verified.
+        </p>
     </div>
-</div>
-""", unsafe_allow_html=True)
+    """)
 
-# =========================================================
-# DASHBOARD METRICS
-# =========================================================
-m1, m2, m3, m4 = st.columns(4)
-dashboard_metrics = [
-    ("🫀 Heart rate", f"{random.randint(68, 88)} BPM", "Sample dashboard value"),
-    ("🩸 SpO₂", f"{random.randint(96, 99)}%", "Sample dashboard value"),
-    ("🚶 Activity", f"{random.randint(4, 10)}k", "Steps • sample value"),
-    ("😴 Sleep", f"{random.uniform(6.5, 8.5):.1f} h", "Sample dashboard value"),
-]
-for col, (label, value, note) in zip((m1, m2, m3, m4), dashboard_metrics):
-    with col:
-        st.markdown(
-            f'<div class="metric-card"><div class="metric-label">{label}</div>'
-            f'<div class="metric-value">{value}</div><div class="metric-note">{note}</div></div>',
-            unsafe_allow_html=True,
-        )
+    if model_error:
+        callout(model_error, "error", "The model could not be loaded")
 
-st.write("")
+    stats = scaler_statistics()
+    analysis = get_analysis()
+    evaluation = analysis.get("eval") if analysis else None
+    best = best_row()
 
-# =========================================================
-# PREDICTION
-# =========================================================
-if page in ["🏠 Dashboard", "🔍 Prediction"]:
-    st.markdown("""
-    <div class="card">
-        <div class="card-title">🔍 Cardiac Risk Prediction</div>
-        <div class="card-sub">
-            Enter the five parameters used by the current project model.
-            The result is a screening output and should not be treated as a medical diagnosis.
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
+    section_head("Model overview", "Read directly from the saved models, scaler and dataset.")
 
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
 
     with c1:
-        age = st.slider("Age (years)", 1, 120, 45)
-        blood_pre = st.slider("Blood pressure (mmHg)", 50, 250, 120)
-
-        bp_label = "Normal" if blood_pre < 120 else "Elevated" if blood_pre < 130 else "High"
-        bp_class = "normal" if blood_pre < 120 else "warn" if blood_pre < 130 else "danger"
-        st.markdown(f'<span class="tag {bp_class}">{bp_label}</span>', unsafe_allow_html=True)
-
-    with c2:
-        cholesterol = st.slider("Cholesterol (mg/dL)", 50, 500, 200)
-        bmi = st.slider("BMI (kg/m²)", 10, 60, 25)
-
-        chol_class = "normal" if cholesterol < 200 else "warn" if cholesterol < 240 else "danger"
-        chol_label = "Desirable" if cholesterol < 200 else "Borderline" if cholesterol < 240 else "High"
-        st.markdown(f'<span class="tag {chol_class}">{chol_label}</span>', unsafe_allow_html=True)
-
-    with c3:
-        glucose_level = st.slider("Fasting glucose (mg/dL)", 20, 400, 100)
-        sex = st.selectbox("Sex", ["Male", "Female"])
-        smoker = st.selectbox("Smoking status", ["No", "Yes", "Former"])
-
-        gluc_class = "normal" if glucose_level < 100 else "warn" if glucose_level < 126 else "danger"
-        gluc_label = "Normal" if glucose_level < 100 else "Elevated" if glucose_level < 126 else "High"
-        st.markdown(f'<span class="tag {gluc_class}">{gluc_label}</span>', unsafe_allow_html=True)
-
-    # Keep the same five model inputs used by the uploaded project.
-    input_data = np.array([[age, blood_pre, cholesterol, bmi, glucose_level]], dtype=float)
-
-    risk_factors = 0
-    if blood_pre >= 130:
-        risk_factors += 1
-    if cholesterol >= 200:
-        risk_factors += 1
-    if bmi >= 25:
-        risk_factors += 1
-    if glucose_level >= 100:
-        risk_factors += 1
-    if smoker == "Yes":
-        risk_factors += 2
-    if age > 60:
-        risk_factors += 1
-
-    preliminary_score = max(30, min(100, 100 - risk_factors * 10))
-
-    st.markdown(f"""
-    <div class="card">
-        <div class="card-title">🧠 Preliminary Health Score</div>
-        <div class="card-sub">A simple visual indicator based on the entered values. It is separate from the ML model probability.</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    pc1, pc2 = st.columns([5, 1])
-    with pc1:
-        st.progress(preliminary_score / 100)
-    with pc2:
-        score_class = "normal" if preliminary_score >= 70 else "warn" if preliminary_score >= 50 else "danger"
-        st.markdown(
-            f'<div style="text-align:right;font-size:24px;font-weight:800;color:'
-            f'{"#0F9D58" if score_class=="normal" else "#D97706" if score_class=="warn" else "#E53E3E"}">'
-            f'{preliminary_score}%</div>',
-            unsafe_allow_html=True,
+        n_in = getattr(model, "n_features_in_", None) if model is not None else None
+        kpi(
+            "Input features",
+            str(int(n_in)) if n_in is not None else str(len(FEATURES)),
+            "Clinical parameters used by every algorithm"
         )
 
-    if st.button("🔍 Run Cardiac Risk Analysis", type="primary", use_container_width=True):
-        with st.spinner("Analyzing the entered parameters..."):
-            time.sleep(0.6)
-
-            if model is not None and scaler is not None:
-                try:
-                    input_scaled = scaler.transform(input_data)
-                    prediction = int(model.predict(input_scaled)[0])
-
-                    if hasattr(model, "predict_proba"):
-                        probability = model.predict_proba(input_scaled)
-                        risk_score = float(probability[0][1])
-                    else:
-                        risk_score = float(prediction)
-                except Exception as exc:
-                    st.error(f"Model prediction failed: {exc}")
-                    st.stop()
-            else:
-                risk_score = min(0.95, max(0.05, (risk_factors / 7)))
-                prediction = int(risk_score >= 0.5)
-
-        result_high = prediction == 1
-        result_color = "#E53E3E" if result_high else "#0F9D58"
-        result_bg = "linear-gradient(135deg,#FFECEC,#FFF5F5)" if result_high else "linear-gradient(135deg,#E7FBF0,#F3FFF8)"
-        result_icon = "⚠️" if result_high else "✅"
-        result_title = "Higher predicted cardiac risk" if result_high else "Lower predicted cardiac risk"
-
-        st.markdown(f"""
-        <div style="background:{result_bg};border:1px solid {result_color}33;border-radius:18px;padding:24px;margin-top:18px;box-shadow:0 8px 24px rgba(15,23,42,.06);">
-            <div style="font-size:12px;font-weight:800;letter-spacing:.8px;color:{result_color};text-transform:uppercase;">Screening result</div>
-            <div style="font-size:28px;font-weight:800;color:{result_color};margin-top:7px;">{result_icon} {result_title}</div>
-            <div style="color:#64748B;font-size:13px;margin-top:6px;">
-                Model output probability: <strong>{risk_score*100:.1f}%</strong>
-                {" • Demo fallback is active" if model is None else ""}
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        g1, g2 = st.columns(2)
-
-        with g1:
-            gauge = go.Figure(go.Indicator(
-                mode="gauge+number",
-                value=risk_score * 100,
-                title={"text": "Model risk probability", "font": {"size": 15, "color": "#475569"}},
-                number={"suffix": "%", "font": {"size": 34, "color": "#101827"}},
-                gauge={
-                    "axis": {"range": [0, 100], "tickcolor": "#94A3B8"},
-                    "bar": {"color": result_color, "thickness": 0.28},
-                    "bgcolor": "#FFFFFF",
-                    "borderwidth": 1,
-                    "bordercolor": "#E2E9F2",
-                    "steps": [
-                        {"range": [0, 33], "color": "#E7FBF0"},
-                        {"range": [33, 66], "color": "#FFF4E0"},
-                        {"range": [66, 100], "color": "#FFECEC"},
-                    ],
-                },
-            ))
-            gauge.update_layout(
-                paper_bgcolor="#FFFFFF",
-                plot_bgcolor="#FFFFFF",
-                height=300,
-                margin=dict(l=20, r=20, t=55, b=10),
+    with c2:
+        if COMPARISON:
+            kpi(
+                "Algorithms compared", str(len(COMPARISON["results"])),
+                "From models/model_comparison.json"
             )
-            st.plotly_chart(gauge, width="stretch", config={"displayModeBar": False})
+        else:
+            kpi("Algorithms compared", "Unavailable", "Run train_model.py", "na")
 
-        with g2:
-            factors = ["Blood pressure", "Cholesterol", "BMI", "Glucose", "Age"]
-            values = [
-                min(100, blood_pre / 180 * 100),
-                min(100, cholesterol / 300 * 100),
-                min(100, bmi / 40 * 100),
-                min(100, glucose_level / 200 * 100),
-                min(100, age / 80 * 100),
-            ]
-            radar = go.Figure()
-            radar.add_trace(go.Scatterpolar(
-                r=values + [values[0]],
-                theta=factors + [factors[0]],
-                fill="toself",
-                fillcolor="rgba(124,92,252,.16)",
-                line=dict(color="#7C5CFC", width=2),
-                marker=dict(size=6, color="#0EA893"),
-                name="Entered values",
-            ))
-            radar.update_layout(
-                polar=dict(
-                    bgcolor="#FFFFFF",
-                    radialaxis=dict(range=[0, 100], gridcolor="#E2E8F0", color="#64748B"),
-                    angularaxis=dict(gridcolor="#E2E8F0", color="#475569"),
-                ),
-                paper_bgcolor="#FFFFFF",
-                font=dict(color="#475569"),
-                height=300,
-                margin=dict(l=40, r=40, t=35, b=10),
-                showlegend=False,
+    with c3:
+        if stats and stats["samples"] is not None:
+            kpi("Training samples", f"{stats['samples']:,}", "From the saved scaler")
+        else:
+            kpi("Training samples", "Unavailable", "Not stored in the scaler", "na")
+
+    with c4:
+        if COMPARISON:
+            kpi(
+                "Test records",
+                f"{COMPARISON.get('n_test', 0):,}",
+                "Unseen data used to compare the algorithms"
             )
-            st.plotly_chart(radar, width="stretch", config={"displayModeBar": False})
+        else:
+            kpi("Test records", "Unavailable", "Run train_model.py", "na")
 
-        st.markdown("""
-        <div class="disclaimer">
-            <strong>Important:</strong> This prediction is an academic ML screening output.
-            It does not diagnose heart disease and should not be used to start, stop, or change medication.
-            If you have concerning symptoms, seek appropriate medical care.
-        </div>
-        """, unsafe_allow_html=True)
-
-# =========================================================
-# ANALYTICS
-# =========================================================
-if page in ["🏠 Dashboard", "📊 Analytics"]:
-    st.write("")
-    st.markdown("""
-    <div class="card">
-        <div class="card-title">📊 Health Analytics</div>
-        <div class="card-sub">Interactive sample trends for demonstrating the dashboard interface.</div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    days = pd.date_range(end=datetime.now(), periods=30)
-    rng = np.random.default_rng(42)
-    trend = pd.DataFrame({
-        "Date": days,
-        "Heart Rate": rng.integers(68, 92, 30),
-        "Systolic BP": rng.integers(112, 142, 30),
-        "Glucose": rng.integers(85, 128, 30),
-    })
-
-    fig = go.Figure()
-    for name, color in [
-        ("Heart Rate", "#E53E3E"),
-        ("Systolic BP", "#3B82F6"),
-        ("Glucose", "#F0B429"),
-    ]:
-        fig.add_trace(go.Scatter(
-            x=trend["Date"],
-            y=trend[name],
-            name=name,
-            mode="lines+markers",
-            line=dict(color=color, width=2.5, shape="spline"),
-            marker=dict(size=5),
-        ))
-    fig.update_layout(
-        title="30-Day Sample Health Trends",
-        paper_bgcolor="#FFFFFF",
-        plot_bgcolor="#FFFFFF",
-        font=dict(color="#475569"),
-        height=360,
-        hovermode="x unified",
-        legend=dict(orientation="h", y=1.12),
-        xaxis=dict(gridcolor="#E2E8F0"),
-        yaxis=dict(gridcolor="#E2E8F0"),
-        margin=dict(l=20, r=20, t=65, b=20),
+    section_head(
+        "Algorithm comparison",
+        "All algorithms ranked by accuracy; the best one gives the final result."
     )
-    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
+    render_comparison()
 
-    a1, a2 = st.columns(2)
-    with a1:
-        water = st.slider("💧 Water intake (glasses)", 0, 16, 8)
-        st.progress(min(water / 12, 1.0))
-        st.caption(f"{water} glasses logged today")
+    section_head("System readiness", "What is available in this installation.")
 
-    with a2:
-        duration = st.slider("🏃 Exercise duration (minutes)", 0, 120, 30)
-        st.progress(min(duration / 60, 1.0))
-        st.caption(f"{duration} minutes logged today")
+    verified = evaluation is not None and evaluation["status"] == "verified"
+
+    rows = []
+    rows.append([
+        "Best model",
+        chip("Loaded", "ok") if model is not None else chip("Not found", "bad"),
+        f"{MODEL_NAME or 'n/a'} ({MODEL_PATH})"
+    ])
+    rows.append([
+        "All algorithms",
+        chip(f"{len(ALL_MODELS)} loaded", "ok") if ALL_MODELS else chip("Not trained", "warn"),
+        str(ALL_MODELS_DIR)
+    ])
+    rows.append([
+        "Scaler",
+        chip("Loaded", "ok") if scaler is not None else chip("Not found", "bad"),
+        str(SCALER_PATH)
+    ])
+
+    if analysis and analysis.get("status") == "ok":
+        rows.append([
+            "Dataset",
+            chip("Loaded", "ok"),
+            f"{len(analysis['X']):,} records in {DATASET_PATH}"
+        ])
+    elif analysis and analysis.get("status") == "error":
+        rows.append(["Dataset", chip("Problem", "warn"), analysis["message"]])
+    else:
+        rows.append(["Dataset", chip("Not found", "off"), str(DATASET_PATH)])
+
+    if verified:
+        rows.append([
+            "Held-out evaluation",
+            chip("Verified", "ok"),
+            "Original split reproduced and matched to the saved scaler"
+        ])
+    elif evaluation is not None:
+        rows.append([
+            "Held-out evaluation",
+            chip("Not verified", "warn"),
+            evaluation["message"]
+        ])
+    else:
+        rows.append([
+            "Held-out evaluation",
+            chip("Unavailable", "off"),
+            "Requires the dataset"
+        ])
+
+    rows.append([
+        "SHAP explanations",
+        chip("Installed", "ok") if shap is not None else chip("Not installed", "off"),
+        "pip install shap" if shap is None else "Available on the Prediction page"
+    ])
+    rows.append([
+        "Gemini assistant",
+        chip("Configured", "ok") if (get_secret("GEMINI_API_KEY") and genai is not None)
+        else chip("Not set up", "off"),
+        "GEMINI_API_KEY in .streamlit/secrets.toml"
+    ])
+
+    html_table(["Component", "Status", "Detail"], rows)
+
+    section_head("Services")
+    n1, n2, n3 = st.columns(3)
+    with n1:
+        render("""
+        <div class="kpi"><div class="kpi-label">Prediction</div>
+        <div class="kpi-note" style="font-size:13.5px;margin-top:10px;">
+        Enter the five clinical values. All algorithms predict; the best one
+        gives the final result, with a SHAP explanation.</div></div>
+        """)
+    with n2:
+        render("""
+        <div class="kpi"><div class="kpi-label">Analytics</div>
+        <div class="kpi-note" style="font-size:13.5px;margin-top:10px;">
+        Compare every algorithm, review the confusion matrix, ROC curve and
+        dataset statistics.</div></div>
+        """)
+    with n3:
+        render("""
+        <div class="kpi"><div class="kpi-label">AI Assistant</div>
+        <div class="kpi-note" style="font-size:13.5px;margin-top:10px;">
+        Ask general heart-health questions. The assistant gives educational
+        information only.</div></div>
+        """)
+
+    disclaimer()
+
 
 # =========================================================
-# AI ASSISTANT
+# PREDICTION PAGE
 # =========================================================
-if page in ["🏠 Dashboard", "💬 AI Assistant"]:
-    st.write("")
-    st.markdown("""
-    <div class="chat-header">
-        <div class="chat-header-title">💬 HeartAI Health Assistant</div>
-        <div class="chat-header-sub">Ask about heart health, nutrition, exercise, symptoms, or your prediction result.</div>
+
+def probability_figure(prob_by_class):
+    fig = go.Figure()
+    colors = {0: TEAL, 1: RED}
+
+    for label, probability in sorted(prob_by_class.items()):
+        fig.add_trace(go.Bar(
+            x=[probability * 100],
+            y=["Model output"],
+            orientation="h",
+            name=f"Class {label}",
+            marker_color=colors.get(label, BLUE),
+            text=[f"{probability * 100:.1f}%"],
+            textposition="inside",
+            insidetextanchor="middle",
+            textfont=dict(color="#FFFFFF", size=15),
+            cliponaxis=False,
+            hovertemplate=f"Class {label}: %{{x:.2f}}%<extra></extra>"
+        ))
+
+    style_figure(fig, 190, "Class probabilities (best model output)")
+    fig.update_layout(
+        barmode="stack",
+        legend=dict(
+            orientation="h", yanchor="bottom", y=1.0,
+            xanchor="right", x=1.0,
+            font=dict(color="#1E293B", size=12)
+        )
+    )
+    fig.update_xaxes(range=[0, 100], ticksuffix="%", title_text="Probability")
+    fig.update_yaxes(visible=False)
+    return fig
+
+
+def all_models_figure(all_preds):
+    """Class 1 probability from every algorithm for the entered values."""
+    rows = [p for p in all_preds if p["probability"] is not None]
+    rows = sorted(rows, key=lambda p: p["probability"])
+    fig = go.Figure(go.Bar(
+        x=[p["probability"] * 100 for p in rows],
+        y=[p["model"] for p in rows],
+        orientation="h",
+        marker_color=[TEAL if p["model"] == BEST_NAME else BLUE for p in rows],
+        text=[f"{p['probability'] * 100:.1f}%" for p in rows],
+        textposition="outside",
+        cliponaxis=False,
+        textfont=dict(color="#1E293B", size=12),
+        hovertemplate="%{y}: %{x:.2f}%<extra></extra>"
+    ))
+    style_figure(fig, 400, "Class 1 probability by algorithm (best model in green)")
+    fig.update_xaxes(range=[0, 115], ticksuffix="%", title_text="Class 1 probability")
+    return fig
+
+
+def zscore_figure(inputs, stats):
+    z_values = [
+        (inputs[name] - stats["mean"][i]) / stats["scale"][i]
+        for i, name in enumerate(FEATURES)
+    ]
+    fig = go.Figure(go.Bar(
+        x=z_values,
+        y=FEATURE_LABELS,
+        orientation="h",
+        marker_color=BLUE,
+        text=[f"{z:+.2f}" for z in z_values],
+        textposition="outside",
+        cliponaxis=False,
+        textfont=dict(color="#1E293B", size=12),
+        hovertemplate="%{y}: %{x:+.2f} standard deviations<extra></extra>"
+    ))
+    style_figure(fig, 300, "Entered values vs training data")
+    pad = max(1.0, max(abs(z) for z in z_values) * 1.3)
+    fig.add_vline(x=0, line_width=1.5, line_color="#64748B")
+    fig.update_xaxes(
+        range=[-pad, pad],
+        title_text="Standard deviations from the training mean"
+    )
+    fig.update_yaxes(autorange="reversed")
+    return fig
+
+
+def shap_figure(shap_info):
+    order = np.argsort(np.abs(shap_info["values"]))
+    values = [shap_info["values"][i] for i in order]
+    labels = [FEATURE_LABELS[i] for i in order]
+
+    fig = go.Figure(go.Bar(
+        x=values,
+        y=labels,
+        orientation="h",
+        marker_color=[RED if v > 0 else TEAL for v in values],
+        text=[f"{v:+.4f}" for v in values],
+        textposition="outside",
+        cliponaxis=False,
+        textfont=dict(color="#1E293B", size=12),
+        hovertemplate="%{y}<br>Contribution: %{x:+.4f}<extra></extra>"
+    ))
+    style_figure(fig, 330, "Feature contribution to the class 1 probability")
+    pad = max(abs(v) for v in values) * 1.35 or 0.05
+    fig.add_vline(x=0, line_width=1.5, line_color="#64748B")
+    fig.update_xaxes(
+        range=[-pad, pad],
+        title_text="SHAP value (change in class 1 probability)"
+    )
+    return fig
+
+
+def render_result(result):
+
+    prediction = result["prediction"]
+    prob_by_class = result.get("prob_by_class")
+    risk_probability = result["probability"]
+    inputs = result["inputs"]
+    all_preds = result.get("all_models") or []
+
+    if prediction == 1:
+        accent = RED
+        title = "Final result: Class 1 predicted"
+        sub = (
+            "The best-performing algorithm assigns the entered values to the "
+            "positive class (heart_disease = 1). This is a screening output "
+            "from a machine-learning model, not a diagnosis."
+        )
+    else:
+        accent = TEAL
+        title = "Final result: Class 0 predicted"
+        sub = (
+            "The best-performing algorithm assigns the entered values to the "
+            "negative class (heart_disease = 0). This is a screening output "
+            "from a machine-learning model and does not rule out heart disease."
+        )
+
+    best = best_row()
+    best_text = (
+        f"Best of {len(COMPARISON['results'])} algorithms "
+        f"({best['accuracy'] * 100:.2f}% accuracy)"
+        if best else "Best saved model"
+    )
+
+    render(f"""
+    <div class="result-card" style="--accent:{accent};">
+        <div class="result-eyebrow">Model output &nbsp;·&nbsp; {esc(result["time"])}</div>
+        <div class="result-title">{esc(title)}</div>
+        <div class="result-sub">{esc(sub)}</div>
+        <div class="badge-row">
+            <span class="badge">Final model: {esc(result["model_name"])}</span>
+            <span class="badge">{esc(best_text)}</span>
+            <span class="badge">Screening output, not a diagnosis</span>
+            <span class="badge">Probability calibration not verified</span>
+        </div>
     </div>
-    """, unsafe_allow_html=True)
+    """)
+
+    if (
+        prob_by_class is not None
+        and (risk_probability >= 0.5) != (prediction == 1)
+    ):
+        callout(
+            "For this model type the predicted class (from predict) and the "
+            "class 1 probability (from predict_proba) do not point the same "
+            "way at a 50% cut-off. Both values are the model's real outputs.",
+            "warning",
+            "Note"
+        )
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        kpi("Predicted class", str(prediction), "From the best algorithm")
+    with k2:
+        if prob_by_class is not None:
+            kpi("Class 1 probability", fmt_pct(risk_probability), "From model.predict_proba")
+        else:
+            kpi("Class 1 probability", "Unavailable", "This model has no predict_proba", "na")
+    with k3:
+        if prob_by_class is not None and 0 in prob_by_class:
+            kpi("Class 0 probability", fmt_pct(prob_by_class[0]), "From model.predict_proba")
+        else:
+            kpi("Class 0 probability", "Unavailable", "This model has no predict_proba", "na")
+    with k4:
+        kpi("Final model", result["model_name"], "Highest accuracy among all algorithms", "text")
+
+    # -------------------------------------------------
+    # ALL ALGORITHMS ON THIS INPUT
+    # -------------------------------------------------
+
+    if all_preds:
+        section_head(
+            "All algorithms on this input",
+            f"Every algorithm predicts; the final result comes from the best "
+            f"one ({BEST_NAME})."
+        )
+        votes = sum(p["prediction"] for p in all_preds)
+        callout(
+            f"{votes} of {len(all_preds)} algorithms predict class 1 and "
+            f"{len(all_preds) - votes} predict class 0. Final result "
+            f"({BEST_NAME}): class {prediction}.",
+            "info",
+            "Algorithm agreement"
+        )
+
+        left_a, right_a = st.columns([3, 2])
+        with left_a:
+            show_chart(all_models_figure(all_preds))
+        with right_a:
+            html_table(
+                ["Algorithm", "Class", "Class 1 prob.", "Role"],
+                [
+                    [
+                        p["model"],
+                        str(p["prediction"]),
+                        fmt_pct(p["probability"]) if p["probability"] is not None else "n/a",
+                        chip("Final result", "ok") if p["model"] == BEST_NAME
+                        else chip("Compared", "off"),
+                    ]
+                    for p in all_preds
+                ],
+                numeric_columns=(1, 2)
+            )
+
+    section_head("Result visualisation")
+    stats = scaler_statistics()
+    left, right = st.columns(2)
+
+    with left:
+        if prob_by_class is not None:
+            show_chart(probability_figure(prob_by_class))
+            st.caption(
+                "Probabilities are the raw outputs of predict_proba. They have "
+                "not been verified as calibrated real-world risk."
+            )
+        else:
+            callout(
+                "This model type does not provide class probabilities.",
+                "info",
+                "Probability not available"
+            )
+
+    with right:
+        if stats is not None:
+            show_chart(zscore_figure(inputs, stats))
+            st.caption(
+                "Each bar shows how far the entered value is from the mean of "
+                "the training data, in standard deviations. Means and "
+                "deviations come from the saved scaler."
+            )
+        else:
+            callout(
+                "The saved scaler does not store training statistics, so the "
+                "comparison with the training data cannot be shown.",
+                "info",
+                "Data not available"
+            )
+
+    # -------------------------------------------------
+    # EXPLAINABLE AI (SHAP)
+    # -------------------------------------------------
+
+    section_head(
+        "Explainable AI (SHAP)",
+        "How each input moved the best model's output relative to the "
+        "average training profile."
+    )
+
+    shap_info = result.get("shap")
+
+    if shap is None:
+        callout(
+            "SHAP is not installed in this environment. Install it with "
+            "'pip install shap' and restart Streamlit to enable explanations.",
+            "info",
+            "SHAP unavailable"
+        )
+    elif shap_info is None:
+        callout("SHAP was not calculated for this prediction.", "info")
+    elif "error" in shap_info:
+        callout(
+            "Your prediction is still available. Details: "
+            + shap_info["error"],
+            "warning",
+            "SHAP explanation could not be calculated"
+        )
+    else:
+        show_chart(shap_figure(shap_info))
+
+        rows = []
+        for i in range(len(FEATURES)):
+            value = shap_info["values"][i]
+            if value > 0:
+                direction = "Toward class 1"
+            elif value < 0:
+                direction = "Away from class 1"
+            else:
+                direction = "No effect"
+            rows.append([
+                FEATURE_LABELS[i],
+                f"{inputs[FEATURES[i]]:g} {FEATURE_UNITS[i]}",
+                f"{shap_info['reference'][i]:.2f} {FEATURE_UNITS[i]}",
+                f"{value:+.4f}",
+                direction
+            ])
+        html_table(
+            ["Feature", "Entered value", "Reference (training mean)",
+             "SHAP value", "Direction"],
+            rows,
+            numeric_columns=(3,)
+        )
+
+        st.caption(
+            f"Reference output at the training-mean profile: "
+            f"{shap_info['base'] * 100:.2f}% (class 1 probability). "
+            f"Model output for the entered values: "
+            f"{shap_info['output'] * 100:.2f}%. Contributions sum to the "
+            f"difference between the two. SHAP describes how the model "
+            f"behaves, not what causes heart disease."
+        )
+
+    # -------------------------------------------------
+    # INPUT SUMMARY
+    # -------------------------------------------------
+
+    section_head("Input summary", "The exact values sent to the models.")
+
+    summary_rows = []
+    for i, name in enumerate(FEATURES):
+        entered = inputs[name]
+        if stats is not None:
+            z = (entered - stats["mean"][i]) / stats["scale"][i]
+            summary_rows.append([
+                FEATURE_LABELS[i],
+                f"{entered:g} {FEATURE_UNITS[i]}",
+                f"{stats['mean'][i]:.2f}",
+                f"{stats['scale'][i]:.2f}",
+                f"{z:+.2f}"
+            ])
+        else:
+            summary_rows.append([
+                FEATURE_LABELS[i], f"{entered:g} {FEATURE_UNITS[i]}",
+                "n/a", "n/a", "n/a"
+            ])
+
+    html_table(
+        ["Parameter", "Entered value", "Training mean", "Training std. dev.", "Standardised (z)"],
+        summary_rows,
+        numeric_columns=(2, 3, 4)
+    )
+
+    # -------------------------------------------------
+    # PDF PATIENT REPORT
+    # -------------------------------------------------
+
+    section_head(
+        "Patient report (PDF)",
+        "Enter the patient's name and download a professional report of "
+        "this prediction."
+    )
+
+    if build_patient_report is None:
+        callout(
+            "Install the required packages with 'pip install reportlab "
+            "matplotlib', make sure report_pdf.py is in the same folder as "
+            "app.py, then restart Streamlit. Details: "
+            + str(REPORT_IMPORT_ERROR),
+            "warning",
+            "PDF report unavailable"
+        )
+    else:
+        report_name = st.text_input(
+            "Patient name (printed on the report)",
+            value=result.get("patient_name", ""),
+            placeholder="Enter the patient's full name",
+            key=f"report_name_{result['time']}"
+        ).strip()
+
+        if not report_name:
+            callout(
+                "Enter the patient's name above to create the PDF report.",
+                "info"
+            )
+        else:
+            cache_key = (result["time"], report_name)
+            cached = st.session_state.get("heartai_pdf_cache")
+            if cached and cached[0] == cache_key:
+                pdf_bytes = cached[1]
+            else:
+                try:
+                    with st.spinner("Preparing the PDF report..."):
+                        pdf_bytes = build_patient_report(
+                            patient_name=report_name,
+                            result=result,
+                            features=FEATURES,
+                            feature_labels=FEATURE_LABELS,
+                            feature_units=FEATURE_UNITS,
+                            stats=stats,
+                            comparison=COMPARISON,
+                            best_name=BEST_NAME,
+                            all_preds=all_preds,
+                        )
+                    st.session_state["heartai_pdf_cache"] = (cache_key, pdf_bytes)
+                except Exception as pdf_error:
+                    pdf_bytes = None
+                    callout(str(pdf_error), "error", "The PDF could not be created")
+
+            if pdf_bytes:
+                safe_name = "".join(
+                    ch if ch.isalnum() else "_" for ch in report_name
+                ).strip("_") or "patient"
+                st.download_button(
+                    "Download patient report (PDF)",
+                    pdf_bytes,
+                    file_name=f"HeartAI_Report_{safe_name}.pdf",
+                    mime="application/pdf",
+                    key="download_pdf_report"
+                )
+
+    export = pd.DataFrame([{
+        "time": result["time"],
+        "patient_name": result.get("patient_name", ""),
+        **{f: inputs[f] for f in FEATURES},
+        "final_model": result["model_name"],
+        "predicted_class": prediction,
+        "class_1_probability": (
+            round(risk_probability, 6) if prob_by_class is not None else ""
+        ),
+        **{
+            f"{p['model']}_class": p["prediction"] for p in all_preds
+        },
+    }])
+    st.download_button(
+        "Download this result (CSV)",
+        export.to_csv(index=False),
+        file_name="heartai_result.csv",
+        mime="text/csv"
+    )
+
+    disclaimer()
+
+
+def page_prediction():
+
+    page_header(
+        "Cardiac Risk Prediction",
+        "Enter the five parameters used by the trained models. All algorithms "
+        "predict; the best-performing one gives the final result. The result "
+        "is an academic screening output, not a diagnosis."
+    )
+
+    if model_error:
+        callout(
+            model_error + " Check that best_model.pkl and scaler.pkl exist "
+            "inside the models folder.",
+            "error",
+            "The model could not be loaded"
+        )
+
+    # -----------------------------------------------------
+    # INPUT FORM
+    # -----------------------------------------------------
+
+    with st.form("heart_prediction_form"):
+
+        st.subheader("Patient parameters")
+
+        patient_name = st.text_input(
+            "Patient name",
+            placeholder="Enter the patient's full name (printed on the PDF report)"
+        )
+
+        col1, col2, col3 = st.columns(3)
+
+        with col1:
+            age = st.slider(
+                "Age (years)",
+                min_value=1,
+                max_value=120,
+                value=45
+            )
+
+            blood_pressure = st.slider(
+                "Blood pressure (mmHg)",
+                min_value=50,
+                max_value=250,
+                value=120
+            )
+
+        with col2:
+            cholesterol = st.slider(
+                "Cholesterol (mg/dL)",
+                min_value=50,
+                max_value=500,
+                value=200
+            )
+
+            bmi = st.slider(
+                "BMI (kg/m²)",
+                min_value=10.0,
+                max_value=60.0,
+                value=25.0,
+                step=0.5
+            )
+
+        with col3:
+            glucose_level = st.slider(
+                "Fasting glucose (mg/dL)",
+                min_value=20,
+                max_value=400,
+                value=100
+            )
+
+            n_algos = len(ALL_MODELS) if ALL_MODELS else 1
+            render(f"""
+            <div class="kpi" style="min-height:0;margin-top:8px;">
+                <div class="kpi-label">Model input</div>
+                <div class="kpi-note" style="font-size:13px;margin-top:8px;">
+                    {len(FEATURES)} features, standardised with the saved
+                    scaler, then evaluated by {n_algos} algorithm(s).
+                </div>
+            </div>
+            """)
+
+        submitted = st.form_submit_button("Run cardiac risk analysis")
+
+    # -----------------------------------------------------
+    # RUN PREDICTION
+    # -----------------------------------------------------
+
+    if submitted:
+
+        if model is None or scaler is None:
+            callout(
+                "Prediction is unavailable because the model or scaler "
+                "could not be loaded.",
+                "error"
+            )
+
+        else:
+            try:
+                values = [
+                    age,
+                    blood_pressure,
+                    cholesterol,
+                    bmi,
+                    glucose_level
+                ]
+
+                model_input = pd.DataFrame(
+                    [values], columns=get_input_columns()
+                )
+
+                # Same scaler as used during training.
+                input_scaled = scaler.transform(model_input)
+
+                # Final result = best algorithm (saved as best_model.pkl).
+                prediction = int(model.predict(input_scaled)[0])
+
+                prob_by_class = None
+                if hasattr(model, "predict_proba"):
+                    probabilities = model.predict_proba(input_scaled)[0]
+                    model_classes = list(model.classes_)
+
+                    prob_by_class = {
+                        int(label): float(p)
+                        for label, p in zip(model_classes, probabilities)
+                    }
+
+                    if 1 in model_classes:
+                        positive_index = model_classes.index(1)
+                        risk_probability = float(
+                            probabilities[positive_index]
+                        )
+                    else:
+                        risk_probability = float(prediction)
+                else:
+                    risk_probability = float(prediction)
+
+                risk_probability = max(0.0, min(1.0, risk_probability))
+
+                # Every other algorithm on the same input.
+                all_preds = predict_all(input_scaled)
+
+                shap_info = None
+                if shap is not None:
+                    try:
+                        with st.spinner("Calculating SHAP feature contributions..."):
+                            shap_info = compute_shap(values, risk_probability)
+                    except Exception as shap_error:
+                        shap_info = {"error": str(shap_error)}
+
+                timestamp = datetime.now().strftime("%d %b %Y, %H:%M:%S")
+
+                st.session_state["heartai_last_prediction"] = {
+                    "prediction": prediction,
+                    "probability": risk_probability,
+                    "prob_by_class": prob_by_class,
+                    "inputs": dict(zip(FEATURES, values)),
+                    "model_name": MODEL_NAME,
+                    "patient_name": patient_name.strip(),
+                    "all_models": all_preds,
+                    "shap": shap_info,
+                    "time": timestamp,
+                }
+
+                history = st.session_state.setdefault("heartai_history", [])
+                history.append({
+                    "Time": timestamp,
+                    "Patient": patient_name.strip() or "Not provided",
+                    **{
+                        f"{FEATURE_LABELS[i]} ({FEATURE_UNITS[i]})": values[i]
+                        for i in range(len(FEATURES))
+                    },
+                    "Final model": MODEL_NAME,
+                    "Predicted class": prediction,
+                    "Class 1 probability": (
+                        f"{risk_probability * 100:.1f}%"
+                        if prob_by_class is not None else "n/a"
+                    ),
+                })
+
+            except Exception as exc:
+                callout(str(exc), "error", "Prediction failed")
+                st.stop()
+
+    # -----------------------------------------------------
+    # DISPLAY RESULT
+    # -----------------------------------------------------
+
+    result = st.session_state.get("heartai_last_prediction")
+
+    if result is not None:
+        render_result(result)
+    else:
+        callout(
+            "Set the parameters above and run the analysis. The final result, "
+            "all-algorithm comparison and SHAP explanation appear here.",
+            "info"
+        )
+
+
+# =========================================================
+# ANALYTICS PAGE
+# =========================================================
+
+def confusion_figure(cm):
+    z = [[cm["tn"], cm["fp"]], [cm["fn"], cm["tp"]]]
+    peak = max(max(row) for row in z) or 1
+
+    fig = go.Figure(go.Heatmap(
+        z=z,
+        x=["Predicted 0", "Predicted 1"],
+        y=["Actual 0", "Actual 1"],
+        colorscale=[[0, "#F1F5F9"], [1, BLUE]],
+        showscale=False,
+        hoverinfo="skip"
+    ))
+    for r, row_label in enumerate(["Actual 0", "Actual 1"]):
+        for c, col_label in enumerate(["Predicted 0", "Predicted 1"]):
+            value = z[r][c]
+            fig.add_annotation(
+                x=col_label, y=row_label, text=f"<b>{value}</b>",
+                showarrow=False,
+                font=dict(
+                    size=20,
+                    color="#FFFFFF" if value > peak / 2 else INK
+                )
+            )
+    style_figure(fig, 340, "Confusion matrix (held-out test set)")
+    fig.update_yaxes(autorange="reversed")
+    return fig
+
+
+def roc_figure(roc, auc):
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=roc["fpr"], y=roc["tpr"], mode="lines",
+        name=f"Model (AUC = {auc:.4f})" if auc is not None else "Model",
+        line=dict(color=BLUE, width=3)
+    ))
+    fig.add_trace(go.Scatter(
+        x=[0, 1], y=[0, 1], mode="lines", name="Chance level",
+        line=dict(color="#64748B", width=1.5, dash="dash")
+    ))
+    style_figure(fig, 340, "ROC curve (held-out test set)")
+    fig.update_layout(
+        legend=dict(
+            orientation="h", yanchor="bottom", y=0.02,
+            xanchor="right", x=0.98,
+            font=dict(color="#1E293B", size=12),
+            bgcolor="rgba(255,255,255,0.85)"
+        )
+    )
+    fig.update_xaxes(title_text="False positive rate", range=[0, 1])
+    fig.update_yaxes(title_text="True positive rate", range=[0, 1.02])
+    return fig
+
+
+def class_stats_row(label, tp, tn, fp, fn):
+    return [
+        f"Class {label}",
+        f"{tp + fn:,}",
+        str(tp), str(tn), str(fp), str(fn),
+        fmt_num(safe_div(tp, tp + fp)),
+        fmt_num(safe_div(tp, tp + fn)),
+        fmt_num(safe_div(tn, tn + fp)),
+        fmt_num(safe_div(tn, tn + fn)),
+        fmt_num(safe_div(2 * tp, 2 * tp + fp + fn)),
+    ]
+
+
+def render_performance_tab(analysis):
+
+    if analysis["status"] == "missing":
+        callout(DATA_MISSING_MESSAGE, "warning")
+        return
+    if analysis["status"] != "ok":
+        callout(analysis["message"], "warning", "Analysis unavailable")
+        return
+
+    evaluation = analysis["eval"]
+
+    if evaluation["status"] != "verified":
+        callout(evaluation["message"], "warning", "Performance metrics not shown")
+        return
+
+    callout(
+        f"The best model ({MODEL_NAME}) was evaluated on the held-out test "
+        f"split (test_size = {TEST_SIZE}, random_state = {RANDOM_STATE}, "
+        f"n = {evaluation['n_test']:,}; training n = {evaluation['n_train']:,}). "
+        f"The split was verified: its training statistics match the "
+        f"statistics stored in the saved scaler.",
+        "success",
+        "Verified evaluation"
+    )
+
+    m = evaluation["metrics"]
+    cards = [
+        ("Accuracy", fmt_num(m["accuracy"])),
+        ("Precision", fmt_num(m["precision"])),
+        ("Recall (sensitivity)", fmt_num(m["recall"])),
+        ("Specificity", fmt_num(m["specificity"])),
+        ("F1-score", fmt_num(m["f1"])),
+        ("ROC-AUC", fmt_num(m["auc"])),
+        ("Matthews corr. coef.", fmt_num(m["mcc"])),
+        ("Negative predictive value", fmt_num(m["npv"])),
+    ]
+
+    for start in (0, 4):
+        columns = st.columns(4)
+        for col, (label, value) in zip(columns, cards[start:start + 4]):
+            with col:
+                if value == "n/a":
+                    kpi(label, "Unavailable", "Cannot be computed for this model", "na")
+                else:
+                    kpi(label, value, "Held-out test set")
+
+    section_head("Confusion matrix and ROC curve")
+    left, right = st.columns(2)
+    with left:
+        show_chart(confusion_figure(evaluation["confusion"]))
+    with right:
+        if evaluation["roc"] is not None:
+            show_chart(roc_figure(evaluation["roc"], m["auc"]))
+        else:
+            callout(
+                "This model does not provide class probabilities, so a ROC "
+                "curve cannot be drawn.",
+                "info",
+                "ROC curve unavailable"
+            )
+
+    section_head(
+        "Per-class statistics",
+        "Each class is treated in turn as the positive class."
+    )
+    cm = evaluation["confusion"]
+    html_table(
+        ["Class", "Support", "TP", "TN", "FP", "FN",
+         "Precision", "Recall", "Specificity", "NPV", "F1"],
+        [
+            class_stats_row(0, cm["tn"], cm["tp"], cm["fn"], cm["fp"]),
+            class_stats_row(1, cm["tp"], cm["tn"], cm["fp"], cm["fn"]),
+        ],
+        numeric_columns=tuple(range(1, 11))
+    )
+    st.caption(
+        "Metrics describe this model on this dataset's held-out test split. "
+        "They are not a guarantee of clinical performance on other populations."
+    )
+
+
+def render_dataset_tab(analysis):
+
+    if analysis["status"] == "missing":
+        callout(DATA_MISSING_MESSAGE, "warning")
+        return
+    if analysis["status"] != "ok":
+        callout(analysis["message"], "warning", "Analysis unavailable")
+        return
+
+    X = analysis["X"]
+    y = analysis["y"]
+    label_map = (
+        dict(zip(X.columns, FEATURE_LABELS))
+        if len(X.columns) == len(FEATURE_LABELS) else {c: c for c in X.columns}
+    )
+
+    positives = int((y == 1).sum())
+    negatives = int((y == 0).sum())
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        kpi("Records", f"{len(X):,}", "Rows in dataset/heart.csv")
+    with c2:
+        kpi("Model features", str(X.shape[1]), "Columns used by the model")
+    with c3:
+        kpi("Class 1 (heart disease)", f"{positives:,}", f"{positives / len(y) * 100:.1f}% of records")
+    with c4:
+        kpi("Class 0", f"{negatives:,}", f"{negatives / len(y) * 100:.1f}% of records")
+
+    section_head(
+        "Class distribution and feature distribution",
+        "Computed from the full dataset file."
+    )
+    left, right = st.columns(2)
+
+    with left:
+        fig = go.Figure(go.Bar(
+            x=["Class 0", "Class 1"],
+            y=[negatives, positives],
+            marker_color=[TEAL, RED],
+            text=[f"{negatives:,}", f"{positives:,}"],
+            textposition="outside",
+            cliponaxis=False,
+            textfont=dict(color="#1E293B", size=13)
+        ))
+        style_figure(fig, 340, "Class distribution")
+        fig.update_yaxes(title_text="Records")
+        show_chart(fig)
+
+    with right:
+        selected = st.selectbox(
+            "Feature",
+            list(X.columns),
+            format_func=lambda c: label_map.get(c, c)
+        )
+        fig = go.Figure()
+        fig.add_trace(go.Histogram(
+            x=X.loc[y == 0, selected], name="Class 0",
+            marker_color=TEAL, opacity=0.7
+        ))
+        fig.add_trace(go.Histogram(
+            x=X.loc[y == 1, selected], name="Class 1",
+            marker_color=RED, opacity=0.7
+        ))
+        style_figure(fig, 290, f"{label_map.get(selected, selected)} by class")
+        fig.update_layout(
+            barmode="overlay",
+            legend=dict(
+                orientation="h", yanchor="bottom", y=1.0,
+                xanchor="right", x=1.0,
+                font=dict(color="#1E293B", size=12)
+            )
+        )
+        fig.update_xaxes(title_text=label_map.get(selected, selected))
+        fig.update_yaxes(title_text="Records")
+        show_chart(fig)
+
+    section_head("Correlation matrix", "Pearson correlation between the model features and the target.")
+    corr_frame = X.copy()
+    corr_frame[TARGET_COLUMN] = y
+    corr = corr_frame.corr()
+    names = [label_map.get(c, c) for c in X.columns] + ["Heart disease"]
+
+    fig = go.Figure(go.Heatmap(
+        z=corr.values, x=names, y=names,
+        zmin=-1, zmax=1, colorscale="RdBu_r", reversescale=False,
+        colorbar=dict(tickfont=dict(color="#334155")),
+        hoverinfo="skip"
+    ))
+    for r in range(len(names)):
+        for c in range(len(names)):
+            value = corr.values[r][c]
+            fig.add_annotation(
+                x=names[c], y=names[r], text=f"{value:.2f}",
+                showarrow=False,
+                font=dict(size=12, color="#FFFFFF" if abs(value) > 0.6 else INK)
+            )
+    style_figure(fig, 440, None)
+    fig.update_yaxes(autorange="reversed")
+    show_chart(fig)
+
+    section_head("Summary statistics")
+    summary = X.describe().T
+    rows = [
+        [
+            label_map.get(name, name),
+            f"{int(row['count']):,}",
+            f"{row['mean']:.2f}", f"{row['std']:.2f}",
+            f"{row['min']:.2f}", f"{row['25%']:.2f}",
+            f"{row['50%']:.2f}", f"{row['75%']:.2f}", f"{row['max']:.2f}",
+        ]
+        for name, row in summary.iterrows()
+    ]
+    html_table(
+        ["Feature", "Count", "Mean", "Std. dev.", "Min", "25%", "Median", "75%", "Max"],
+        rows,
+        numeric_columns=tuple(range(1, 9))
+    )
+
+
+def render_model_card_tab():
+
+    if model is None or scaler is None:
+        callout("The model or scaler could not be loaded.", "error")
+        return
+
+    stats = scaler_statistics()
+    n_in = getattr(model, "n_features_in_", None)
+    classes = getattr(model, "classes_", None)
+
+    def modified(path):
+        try:
+            return datetime.fromtimestamp(path.stat().st_mtime).strftime("%d %b %Y, %H:%M")
+        except OSError:
+            return "n/a"
+
+    rows = [
+        ["Selected algorithm", MODEL_NAME or "n/a"],
+        ["Model class", type(model).__name__],
+        ["Python module", type(model).__module__],
+        ["Classes", ", ".join(str(c) for c in classes) if classes is not None else "n/a"],
+        ["Input features", str(int(n_in)) if n_in is not None else str(len(FEATURES))],
+        ["Feature order", ", ".join(get_input_columns())],
+        ["Scaler type", type(scaler).__name__],
+        [
+            "Samples seen by scaler",
+            f"{stats['samples']:,}" if stats and stats["samples"] is not None else "n/a"
+        ],
+        ["Model file updated", modified(MODEL_PATH)],
+        ["Scaler file updated", modified(SCALER_PATH)],
+    ]
+    section_head("Model card", "Read from the saved model and scaler objects.")
+    html_table(["Property", "Value"], rows)
+
+    if stats is not None:
+        section_head("Training-data statistics", "Stored inside the saved scaler (computed on the training split).")
+        html_table(
+            ["Feature", "Mean", "Std. dev."],
+            [
+                [FEATURE_LABELS[i], f"{stats['mean'][i]:.4f}", f"{stats['scale'][i]:.4f}"]
+                for i in range(len(FEATURES))
+            ],
+            numeric_columns=(1, 2)
+        )
+
+    importance = None
+    importance_note = ""
+    if hasattr(model, "feature_importances_"):
+        importance = np.asarray(model.feature_importances_, dtype=float)
+        importance_note = "Model attribute: feature_importances_"
+    elif hasattr(model, "coef_"):
+        importance = np.abs(np.asarray(model.coef_, dtype=float)).ravel()
+        importance_note = "Model attribute: absolute value of coef_ (on standardised inputs)"
+
+    if importance is not None and len(importance) == len(FEATURES):
+        section_head("Model-internal feature importance", importance_note)
+        order = np.argsort(importance)
+        fig = go.Figure(go.Bar(
+            x=[float(importance[i]) for i in order],
+            y=[FEATURE_LABELS[i] for i in order],
+            orientation="h",
+            marker_color=BLUE,
+            text=[f"{importance[i]:.3f}" for i in order],
+            textposition="outside",
+            cliponaxis=False,
+            textfont=dict(color="#1E293B", size=12)
+        ))
+        style_figure(fig, 300, None)
+        fig.update_xaxes(title_text="Importance", range=[0, float(importance.max()) * 1.2])
+        show_chart(fig)
+        st.caption(
+            "Importance describes how the model uses each feature internally. "
+            "It does not indicate medical causation."
+        )
+
+    try:
+        params = model.get_params()
+    except Exception:
+        params = None
+
+    if params:
+        with st.expander("Model hyper-parameters"):
+            html_table(
+                ["Parameter", "Value"],
+                [[k, str(v)] for k, v in sorted(params.items())]
+            )
+
+
+def render_history_tab():
+
+    history = st.session_state.get("heartai_history", [])
+
+    if not history:
+        callout(
+            "No predictions have been made in this session yet. Records "
+            "appear here after you run an analysis on the Prediction page.",
+            "info",
+            "No session records"
+        )
+        return
+
+    frame = pd.DataFrame(history)
+    html_table(
+        list(frame.columns),
+        frame.astype(str).values.tolist()
+    )
+    st.caption(
+        "These are the predictions actually made in this browser session. "
+        "They are not stored permanently."
+    )
+    st.download_button(
+        "Download session history (CSV)",
+        frame.to_csv(index=False),
+        file_name="heartai_session_history.csv",
+        mime="text/csv"
+    )
+
+
+def page_analytics():
+
+    page_header(
+        "Model Analytics",
+        "Algorithm comparison, verified performance of the best model, "
+        "dataset statistics and model card. Every value is computed from your "
+        "saved models, scaler or dataset; anything that cannot be verified is "
+        "marked unavailable."
+    )
+
+    tab_cmp, tab_perf, tab_data, tab_model, tab_history = st.tabs([
+        "Algorithm comparison", "Best model performance",
+        "Dataset", "Model card", "Session history"
+    ])
+
+    analysis = get_analysis()
+
+    with tab_cmp:
+        render_comparison(show_metric_chart=True)
+
+    with tab_perf:
+        if analysis["status"] == "no_model":
+            callout(analysis["message"], "error")
+        else:
+            render_performance_tab(analysis)
+
+    with tab_data:
+        if analysis["status"] == "no_model":
+            callout(analysis["message"], "error")
+        else:
+            render_dataset_tab(analysis)
+
+    with tab_model:
+        render_model_card_tab()
+
+    with tab_history:
+        render_history_tab()
+
+    disclaimer()
+
+
+# =========================================================
+# AI ASSISTANT PAGE
+# =========================================================
+
+def page_assistant():
+
+    page_header(
+        "HeartAI Health Assistant",
+        "Ask general questions about heart health, nutrition, exercise, "
+        "and cardiovascular risk factors. The assistant provides general "
+        "educational information and cannot diagnose or treat medical "
+        "conditions."
+    )
+
+    gemini_api_key = get_secret("GEMINI_API_KEY")
+    gemini_model = get_secret("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
+
+    if not gemini_api_key:
+
+        callout(
+            "Add GEMINI_API_KEY to .streamlit/secrets.toml to enable the "
+            "assistant.",
+            "warning",
+            "Gemini API key is not configured"
+        )
+
+        render('<div class="codeblock">GEMINI_API_KEY = "YOUR_API_KEY_HERE"</div>')
+
+    elif genai is None:
+
+        callout(
+            "Install it using: pip install google-genai",
+            "error",
+            "The Google GenAI package is not installed"
+        )
+
+    if "heartai_chat_history" not in st.session_state:
+        st.session_state["heartai_chat_history"] = []
+
+    history_col1, history_col2 = st.columns([5, 2])
+
+    with history_col2:
+        if st.button("Clear Chat"):
+            st.session_state["heartai_chat_history"] = []
+            st.rerun()
+
+    for message in st.session_state["heartai_chat_history"]:
+
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
     emergency_keywords = [
-        "heart attack", "cardiac arrest", "severe chest pain",
-        "chest pain right now", "chest pain now", "can't breathe",
-        "cannot breathe", "difficulty breathing", "severe shortness of breath",
-        "fainting and chest pain",
+        "heart attack",
+        "cardiac arrest",
+        "severe chest pain",
+        "chest pain right now",
+        "chest pain now",
+        "can't breathe",
+        "cannot breathe",
+        "difficulty breathing",
+        "severe shortness of breath",
+        "fainting and chest pain"
     ]
 
     def get_gemini_response(question):
-        q = question.lower().strip()
 
-        if not q:
-            return "Please type a question about heart health or related topics."
+        question_lower = question.lower().strip()
 
-        if any(k in q for k in emergency_keywords):
+        if not question_lower:
+            return "Please enter a question."
+
+        if any(keyword in question_lower for keyword in emergency_keywords):
             return (
-                "⚠️ **This may be a medical emergency.** If you are currently "
-                "experiencing severe or new chest pain, severe breathing difficulty, "
-                "fainting, or symptoms that could indicate a heart attack or cardiac "
-                "emergency, seek emergency medical care immediately. HeartAI cannot "
+                "⚠️ **This may be a medical emergency.** "
+                "If you are experiencing severe or new chest pain, "
+                "severe breathing difficulty, fainting, or symptoms "
+                "that may indicate a cardiac emergency, seek emergency "
+                "medical care immediately (112 in India). HeartAI cannot "
                 "diagnose or treat emergencies."
             )
 
-        prompt = f"""
-You are HeartAI, a helpful AI health assistant inside a student heart-disease
-prediction project.
+        last = st.session_state.get("heartai_last_prediction")
+        context = ""
+        if last is not None:
+            entered = ", ".join(
+                f"{FEATURE_LABELS[i]} {last['inputs'][FEATURES[i]]:g} {FEATURE_UNITS[i]}"
+                for i in range(len(FEATURES))
+            )
+            probability_text = (
+                f"{last['probability'] * 100:.1f}%"
+                if last.get("prob_by_class") is not None else "not available"
+            )
+            context = (
+                "\nThe user ran the project's model in this session. "
+                f"Entered values: {entered}. "
+                f"Final model: {last.get('model_name')}. "
+                f"Predicted class: {last['prediction']}. "
+                f"Class 1 probability: {probability_text} (not verified as "
+                "calibrated). Use this only if the user asks about their "
+                "result, and never present it as a diagnosis.\n"
+            )
 
-Answer clearly and naturally. Focus on heart/cardiovascular health, nutrition,
-exercise, lifestyle, risk factors, symptoms, and interpretation of this project's
-screening output.
+        prompt = f"""
+You are HeartAI, an educational assistant inside a student
+heart-disease prediction project.
+
+Answer clearly and naturally. Focus on:
+- Heart and cardiovascular health
+- Nutrition and exercise
+- Lifestyle and risk factors
+- General health education
+- Understanding this project's screening output
 
 Safety rules:
 - Do not diagnose diseases.
 - Do not replace a doctor.
-- Do not prescribe or change medication doses.
-- For potentially serious symptoms, recommend professional medical evaluation.
-- For emergency symptoms, advise immediate emergency medical care.
-- Use simple language and answer the question directly first.
-- If unrelated to health, politely explain that HeartAI focuses on heart and health topics.
-
+- Do not prescribe medication or change medication doses.
+- For serious symptoms, recommend professional medical evaluation.
+- For emergency symptoms, advise immediate emergency care.
+- Use simple language.
+- Answer the user's question directly.
+- If the question is unrelated to health, politely explain
+  that HeartAI focuses on health education.
+{context}
 User question:
 {question}
 """
 
         try:
-            client = get_gemini_client()
+            client = get_gemini_client(gemini_api_key)
+
             response = client.models.generate_content(
-                model="gemini-3.5-flash-lite",
-                contents=prompt,
+                model=gemini_model,
+                contents=prompt
             )
-            text = getattr(response, "text", None)
-            if text:
-                return text.strip()
-            return "I couldn't generate a response. Please try again."
-        except Exception:
+
+            response_text = getattr(response, "text", None)
+
+            if response_text:
+                return response_text.strip()
+
             return (
-                "⚠️ Gemini is temporarily unavailable. "
-                "Please verify your API key, internet connection, and selected Gemini model."
+                "I couldn't generate a response. "
+                "Please try asking in a different way."
             )
 
-    if "heartai_chat_history" not in st.session_state:
-        st.session_state.heartai_chat_history = []
+        except Exception as exc:
 
-    for message in st.session_state.heartai_chat_history:
-        with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            return (
+                "Gemini is temporarily unavailable. "
+                "Check your API key, internet connection, "
+                "and selected model. "
+                f"Technical details: {exc}"
+            )
 
-    question = st.chat_input("Ask HeartAI anything about heart health...")
+    question = st.chat_input("Ask HeartAI about heart health...")
 
     if question:
-        st.session_state.heartai_chat_history.append({"role": "user", "content": question})
+
+        st.session_state["heartai_chat_history"].append({
+            "role": "user",
+            "content": question
+        })
+
         with st.chat_message("user"):
             st.markdown(question)
 
         with st.chat_message("assistant"):
-            with st.spinner("HeartAI is thinking..."):
-                answer = get_gemini_response(question)
+
+            if not gemini_api_key or genai is None:
+
+                answer = (
+                    "The AI assistant is not configured yet. "
+                    "Please add your Gemini API key and install "
+                    "the Google GenAI package."
+                )
+
+            else:
+
+                with st.spinner("HeartAI is thinking..."):
+                    answer = get_gemini_response(question)
+
             st.markdown(answer)
 
-        st.session_state.heartai_chat_history.append({"role": "assistant", "content": answer})
+        st.session_state["heartai_chat_history"].append({
+            "role": "assistant",
+            "content": answer
+        })
+
 
 # =========================================================
-# PROJECT TEAM
+# PROJECT TEAM PAGE
 # =========================================================
-if page == "👥 Project Team":
-    st.write("")
-    st.markdown("""
-    <div class="team-hero">
-        <div class="team-hero-title">👥 Project Team &amp; Acknowledgement</div>
-        <div class="team-hero-sub">
-            HeartAI — Cardiac Intelligence Platform is developed as an academic project,
-            combining machine learning, data visualization, and generative AI to support
-            cardiac risk screening and health awareness.
-        </div>
-        <div class="univ-badge">🎓 CSJM University, Kanpur</div>
-    </div>
-    """, unsafe_allow_html=True)
 
-    st.markdown("""
-    <div class="card">
-        <div class="card-title">🛠️ Developed By</div>
-        <div class="card-sub">Team members who designed, built, and tested the HeartAI platform.</div>
-    </div>
-    """, unsafe_allow_html=True)
+def page_team():
 
-    t1, t2 = st.columns(2)
+    page_header(
+        "Project Team",
+        "HeartAI is an academic project combining machine learning, data "
+        "visualisation, and generative AI for health awareness. "
+        "CSJM University, Kanpur."
+    )
+
+    section_head("Developed by", "Team members who designed, built, and tested the platform.")
+
+    team_col1, team_col2 = st.columns(2)
+
     team_members = [
-        ("Prem Sharma", "320", "Development &amp; Design"),
-        ("Krishna Kumar Verma", "290", "Development &amp; Testing"),
+        ("Prem Sharma", "320", "Development & Design"),
+        ("Krishna Kumar Verma", "290", "Development & Testing")
     ]
-    for col, (name, roll, role) in zip((t1, t2), team_members):
-        initials = "".join([w[0] for w in name.split()[:2]]).upper()
+
+    for col, (name, roll, role) in zip(
+        [team_col1, team_col2],
+        team_members
+    ):
+
         with col:
-            st.markdown(f"""
+
+            initials = "".join(
+                word[0] for word in name.split()[:2]
+            ).upper()
+
+            render(f"""
             <div class="team-card">
-                <div class="team-avatar">{initials}</div>
-                <div class="team-name">{name}</div>
-                <div class="team-roll">Roll No. {roll}</div>
-                <div class="team-role">{role}</div>
+                <div class="avatar">{esc(initials)}</div>
+                <div class="team-name">{esc(name)}</div>
+                <div class="team-roll">Roll No. {esc(roll)}</div>
+                <div class="team-role">{esc(role)}</div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
-    st.write("")
-    st.markdown("""
-    <div class="card">
-        <div class="card-title">🧭 Under the Guidance Of</div>
-        <div class="card-sub">This project was completed under academic mentorship and supervision.</div>
-    </div>
-    """, unsafe_allow_html=True)
+    section_head("Project guide")
 
-    st.markdown("""
-    <div class="guide-card">
-        <div class="guide-avatar">PT</div>
-        <div>
-            <div class="guide-label">Project Guide</div>
-            <div class="guide-name">Pragya Tripathi Ma'am</div>
-            <div class="guide-role">Faculty Guide, CSJM University, Kanpur</div>
-        </div>
+    render("""
+    <div class="team-card" style="text-align:left;">
+        <div class="team-name">Pragya Tripathi Ma'am</div>
+        <div class="team-role">Faculty Guide, CSJM University, Kanpur</div>
     </div>
-    """, unsafe_allow_html=True)
+    """)
 
-    st.write("")
-    st.markdown("""
-    <div class="disclaimer">
-        <strong>Note:</strong> HeartAI is an academic project built for learning purposes.
-        It is not a certified medical device, and its predictions should not be used
-        as a substitute for professional medical advice.
-    </div>
-    """, unsafe_allow_html=True)
+    disclaimer(
+        "HeartAI is an academic project developed for learning and "
+        "demonstration. It is not a certified medical device and should "
+        "not replace professional medical advice."
+    )
+
 
 # =========================================================
-# FOOTER
+# ROUTER + FOOTER
 # =========================================================
-st.markdown("""
+
+portal_header(page)
+
+if page == "Dashboard":
+    page_dashboard()
+elif page == "Prediction":
+    page_prediction()
+elif page == "Analytics":
+    page_analytics()
+elif page == "AI Assistant":
+    page_assistant()
+elif page == "Project Team":
+    page_team()
+
+render("""
 <div class="footer">
-    <div style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;margin-bottom:10px;">
-        HEARTAI • CARDIAC INTELLIGENCE PLATFORM
-    </div>
-    <strong>Python</strong> · Streamlit · Scikit-learn · Plotly · Gemini
-    <div style="margin-top:12px;font-size:11px;">
-        Academic project • AI output is informational and not a medical diagnosis.
+    <div class="foot-title">HEARTAI · CARDIAC RISK ASSESSMENT PORTAL</div>
+    <strong>Python</strong> · Streamlit · Scikit-learn · SHAP · Plotly · Gemini
+    <div style="margin-top:8px;font-size:11.5px;">
+        Academic project, CSJM University, Kanpur · AI output is informational and not a medical diagnosis.
     </div>
 </div>
-""", unsafe_allow_html=True)
+""")
