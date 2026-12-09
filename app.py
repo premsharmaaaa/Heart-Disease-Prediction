@@ -9,6 +9,9 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import i18n
+
+i18n.install()
 from sklearn.metrics import (
     confusion_matrix,
     matthews_corrcoef,
@@ -87,6 +90,7 @@ PAGES = [
     "Dashboard",
     "Prediction",
     "Analytics",
+    "How It Was Tested",
     "AI Assistant",
     "Project Team"
 ]
@@ -1012,24 +1016,42 @@ def load_model_files():
 @st.cache_resource
 def load_all_models(signature):
     """Load every trained algorithm and the comparison table written by
-    train_model.py. `signature` refreshes the cache when the file changes."""
+    train_model.py. `signature` refreshes the cache when the file changes.
+
+    Returns (models, comparison, failures). `failures` lists every algorithm
+    that could NOT be loaded and why, so nothing is skipped silently."""
     if not COMPARISON_PATH.exists():
-        return {}, None
+        return {}, None, []
     try:
         with open(COMPARISON_PATH) as f:
             comparison = json.load(f)
-    except Exception:
-        return {}, None
+    except Exception as exc:
+        return {}, None, [{
+            "model": "model_comparison.json",
+            "file": str(COMPARISON_PATH),
+            "reason": f"Could not read the comparison file: {exc}",
+        }]
 
     loaded = {}
+    failures = []
     for row in comparison.get("results", []):
         path = ALL_MODELS_DIR / row["file"]
-        if path.exists():
-            try:
-                loaded[row["model"]] = joblib.load(path)
-            except Exception:
-                pass
-    return loaded, comparison
+        if not path.exists():
+            failures.append({
+                "model": row["model"],
+                "file": str(path),
+                "reason": "File not found on this server",
+            })
+            continue
+        try:
+            loaded[row["model"]] = joblib.load(path)
+        except Exception as exc:
+            failures.append({
+                "model": row["model"],
+                "file": str(path),
+                "reason": f"{type(exc).__name__}: {str(exc)[:160]}",
+            })
+    return loaded, comparison, failures
 
 
 model, scaler, model_error = load_model_files()
@@ -1037,7 +1059,7 @@ model, scaler, model_error = load_model_files()
 _comparison_stamp = (
     COMPARISON_PATH.stat().st_mtime if COMPARISON_PATH.exists() else 0
 )
-ALL_MODELS, COMPARISON = load_all_models(_comparison_stamp)
+ALL_MODELS, COMPARISON, MODEL_LOAD_FAILURES = load_all_models(_comparison_stamp)
 BEST_NAME = COMPARISON["best_model"] if COMPARISON else None
 
 # Shows "Random Forest" / "XGBoost" etc. instead of the Python class name.
@@ -1053,6 +1075,32 @@ def best_row():
         if row["model"] == BEST_NAME:
             return row
     return None
+
+
+def cv_available():
+    """True when train_model.py stored k-fold cross-validation scores."""
+    return bool(COMPARISON) and bool(COMPARISON.get("results")) and all(
+        "cv_mean" in r for r in COMPARISON["results"]
+    )
+
+
+def rank_key(r):
+    """Same rule as train_model.py: CV accuracy first, then test accuracy,
+    F1 and ROC-AUC as tie-breakers."""
+    auc = r["auc"] if r.get("auc") is not None else 0
+    if cv_available():
+        return (r["cv_mean"], r["accuracy"], r["f1"], auc)
+    return (r["accuracy"], r["f1"], auc)
+
+
+def ranked_results():
+    if not COMPARISON:
+        return []
+    return sorted(COMPARISON["results"], key=rank_key, reverse=True)
+
+
+def fmt_count(value):
+    return "n/a" if value is None else f"{int(value):,}"
 
 
 # =========================================================
@@ -1403,7 +1451,7 @@ def comparison_figure():
     ))
     style_figure(
         fig, 420,
-        f"Accuracy of all {len(rows)} algorithms (held-out test set)"
+        f"Test accuracy of all {len(rows)} algorithms (held-out test set)"
     )
     lowest = min(r["accuracy"] for r in rows) * 100
     fig.update_xaxes(
@@ -1414,9 +1462,36 @@ def comparison_figure():
     return fig
 
 
+def cv_figure():
+    """Box plot of the k cross-validation fold scores of every algorithm."""
+    rows = list(reversed(ranked_results()))
+    folds = COMPARISON.get("cv_folds") or len(rows[0]["cv_scores"])
+    fig = go.Figure()
+    for r in rows:
+        fig.add_trace(go.Box(
+            x=[s * 100 for s in r["cv_scores"]],
+            name=r["model"],
+            orientation="h",
+            boxpoints="all",
+            jitter=0.4,
+            pointpos=0,
+            marker=dict(color=BLUE, size=7),
+            line=dict(color=BLUE),
+            fillcolor="rgba(31, 78, 154, 0.15)",
+            showlegend=False,
+            hovertemplate="%{y}: %{x:.2f}%<extra></extra>"
+        ))
+    style_figure(
+        fig, 440,
+        f"{folds}-fold cross-validated accuracy (each dot is one fold)"
+    )
+    fig.update_xaxes(ticksuffix="%", title_text="Validation accuracy")
+    return fig
+
+
 def metrics_figure():
     """Grouped bars: precision, recall, F1 for every algorithm."""
-    rows = sorted(COMPARISON["results"], key=lambda r: -r["accuracy"])
+    rows = ranked_results()
     names = [r["model"] for r in rows]
     fig = go.Figure()
     for key, label, color in (
@@ -1443,8 +1518,79 @@ def metrics_figure():
     return fig
 
 
+PR_COLORS = [
+    BLUE, SAFFRON, TEAL, RED, "#7C3AED",
+    "#0891B2", "#CA8A04", "#DB2777", "#475569",
+]
+
+
+def pr_figure():
+    """Precision-recall curves of every algorithm on the held-out test set.
+    Returns None when the comparison file has no curve data."""
+    rows = [r for r in ranked_results() if r.get("pr")]
+    if not rows:
+        return None
+    rate = (COMPARISON.get("data_checks") or {}).get("test_positive_rate")
+    fig = go.Figure()
+    lowest = 1.0
+    for i, r in enumerate(rows):
+        pr = r["pr"]
+        lowest = min(lowest, min(pr["precision"]))
+        ap = f" (AP {r['ap']:.3f})" if r.get("ap") is not None else ""
+        fig.add_trace(go.Scatter(
+            x=pr["recall"], y=pr["precision"], mode="lines",
+            name=f"{r['model']}{ap}",
+            line=dict(color=PR_COLORS[i % len(PR_COLORS)], width=2),
+            hovertemplate=(
+                "%{fullData.name}<br>Recall %{x:.3f}<br>"
+                "Precision %{y:.3f}<extra></extra>"
+            )
+        ))
+    if rate is not None:
+        lowest = min(lowest, rate)
+        fig.add_hline(
+            y=rate, line_dash="dash", line_color="#64748B",
+            annotation_text=f"No-skill baseline ({rate:.2f})",
+            annotation_position="bottom left",
+            annotation_font_color="#475569"
+        )
+    style_figure(
+        fig, 460,
+        "Precision-recall curves of all algorithms (held-out test set)"
+    )
+    fig.update_xaxes(range=[0, 1], title_text="Recall")
+    fig.update_yaxes(
+        range=[max(0.0, lowest - 0.05), 1.02], title_text="Precision"
+    )
+    fig.update_layout(
+        legend=dict(font=dict(color="#1E293B", size=12), bgcolor="rgba(255,255,255,0.85)")
+    )
+    return fig
+
+
+def render_load_failures():
+    """Show which algorithms could not be loaded, and why."""
+    if not MODEL_LOAD_FAILURES:
+        return
+    expected = len(COMPARISON["results"]) if COMPARISON else 0
+    callout(
+        f"Only {len(ALL_MODELS)} of {expected} algorithms could be loaded, so "
+        "the others are missing from the prediction table. Common causes: the "
+        "file was not pushed to GitHub (check .gitignore and the 100 MB file "
+        "limit), or the scikit-learn / xgboost version on the server differs "
+        "from the one used for training.",
+        "warning",
+        "Some algorithms did not load"
+    )
+    html_table(
+        ["Algorithm", "File", "Reason"],
+        [[f["model"], f["file"], f["reason"]] for f in MODEL_LOAD_FAILURES]
+    )
+
+
 def render_comparison(show_metric_chart=False):
-    """Chart + table + best-model banner. Used on Dashboard and Analytics."""
+    """Charts + table + final-result banner. Used on Dashboard and Analytics.
+    The winner is named only AFTER the charts and the table."""
     if not COMPARISON:
         callout(
             "Run 'python train_model.py' to create "
@@ -1455,62 +1601,115 @@ def render_comparison(show_metric_chart=False):
         return
 
     best = best_row()
-    ranked = sorted(COMPARISON["results"], key=lambda r: -r["accuracy"])
+    ranked = ranked_results()
     total = len(ranked)
-    callout(
-        "Step 1: all algorithms were trained on the same data. "
-        "Step 2: each was tested on the same unseen test records. "
-        "Step 3: they were ranked by accuracy (F1 and ROC-AUC break ties). "
-        "Step 4: the top-ranked algorithm is used for the final prediction.",
-        "info",
-        "How the final algorithm is chosen"
-    )
-    if total > 1:
-        runner = ranked[1]
-        margin = (best["accuracy"] - runner["accuracy"]) * 100
-        detail = (
-            f" It leads the runner-up, {runner['model']}, by "
-            f"{margin:.2f} percentage points."
-            if margin > 0 else
-            f" It ties with {runner['model']} on accuracy and wins on the "
-            f"tie-break metrics."
+    use_cv = cv_available()
+    folds = COMPARISON.get("cv_folds")
+
+    if use_cv:
+        steps = (
+            "Step 1: all algorithms were trained on the same training data. "
+            f"Step 2: each was scored with {folds}-fold cross-validation on "
+            "that training data. Step 3: they were ranked by mean "
+            "cross-validated accuracy (test accuracy, F1 and ROC-AUC break "
+            "ties). Step 4: the top-ranked algorithm was scored once on the "
+            "unseen test records and is used for the final prediction."
         )
     else:
-        detail = ""
-    # The winner is revealed only AFTER the chart and table below.
-    final_text = (
-        f"Out of {total} algorithms, {BEST_NAME} scored the highest accuracy "
-        f"({best['accuracy'] * 100:.2f}%) on the test set.{detail} "
-        f"It is therefore used for the final prediction."
-    )
+        steps = (
+            "Step 1: all algorithms were trained on the same data. "
+            "Step 2: each was tested on the same unseen test records. "
+            "Step 3: they were ranked by accuracy (F1 and ROC-AUC break "
+            "ties). Step 4: the top-ranked algorithm is used for the final "
+            "prediction. Re-run train_model.py to add cross-validation."
+        )
+    callout(steps, "info", "How the final algorithm is chosen")
 
+    render_load_failures()
+
+    if use_cv:
+        show_chart(cv_figure())
     show_chart(comparison_figure())
 
     if show_metric_chart:
         show_chart(metrics_figure())
+        pr_fig = pr_figure()
+        if pr_fig is not None:
+            show_chart(pr_fig)
+            st.caption(
+                "Precision-recall curves on the held-out test set. AP is the "
+                "average precision (area under the curve); the dashed line is "
+                "a classifier that guesses at the dataset's positive rate."
+            )
 
     rows = []
-    for rank, r in enumerate(
-        sorted(COMPARISON["results"], key=lambda r: -r["accuracy"]), start=1
-    ):
-        rows.append([
-            str(rank), r["model"], fmt_num(r["accuracy"]),
-            fmt_num(r["precision"]), fmt_num(r["recall"]),
-            fmt_num(r["f1"]), fmt_num(r["auc"])
-        ])
-    html_table(
-        ["Rank", "Algorithm", "Accuracy", "Precision", "Recall", "F1", "ROC-AUC"],
-        rows,
-        numeric_columns=(0, 2, 3, 4, 5, 6)
-    )
+    for rank, r in enumerate(ranked, start=1):
+        if use_cv:
+            rows.append([
+                str(rank), r["model"],
+                f"{r['cv_mean'] * 100:.2f}% ± {r['cv_std'] * 100:.2f}",
+                fmt_num(r["accuracy"]), fmt_num(r["precision"]),
+                fmt_num(r["recall"]), fmt_num(r["f1"]), fmt_num(r["auc"])
+            ])
+        else:
+            rows.append([
+                str(rank), r["model"], fmt_num(r["accuracy"]),
+                fmt_num(r["precision"]), fmt_num(r["recall"]),
+                fmt_num(r["f1"]), fmt_num(r["auc"])
+            ])
+    if use_cv:
+        html_table(
+            ["Rank", "Algorithm", f"{folds}-fold CV accuracy", "Test accuracy",
+             "Precision", "Recall", "F1", "ROC-AUC"],
+            rows, numeric_columns=(0, 2, 3, 4, 5, 6, 7)
+        )
+    else:
+        html_table(
+            ["Rank", "Algorithm", "Accuracy", "Precision", "Recall", "F1",
+             "ROC-AUC"],
+            rows, numeric_columns=(0, 2, 3, 4, 5, 6)
+        )
     st.caption(
-        f"All algorithms were trained on the same training split "
-        f"(n = {COMPARISON.get('n_train', 'n/a'):,}) and evaluated on the same "
-        f"held-out test split (n = {COMPARISON.get('n_test', 'n/a'):,}). "
-        "The best algorithm is the one with the highest accuracy, with F1 and "
-        "ROC-AUC used to break ties."
+        "All algorithms were trained on the same training split "
+        f"(n = {fmt_count(COMPARISON.get('n_train'))}) and evaluated on the "
+        f"same held-out test split (n = {fmt_count(COMPARISON.get('n_test'))}). "
+        "See the 'How It Was Tested' page for the cross-validation folds, "
+        "data checks and precision-recall curves."
     )
 
+    # Final result: revealed last.
+    if total > 1:
+        runner = ranked[1]
+        if use_cv:
+            margin = (best["cv_mean"] - runner["cv_mean"]) * 100
+            unit = "cross-validated accuracy"
+        else:
+            margin = (best["accuracy"] - runner["accuracy"]) * 100
+            unit = "accuracy"
+        detail = (
+            f" It leads the runner-up, {runner['model']}, by "
+            f"{margin:.2f} percentage points of {unit}."
+            if margin > 0 else
+            f" It ties with {runner['model']} on {unit} and wins on the "
+            f"tie-break metrics."
+        )
+    else:
+        detail = ""
+
+    if use_cv:
+        final_text = (
+            f"Out of {total} algorithms, {BEST_NAME} had the highest mean "
+            f"{folds}-fold cross-validated accuracy "
+            f"({best['cv_mean'] * 100:.2f}% ± {best['cv_std'] * 100:.2f}). "
+            f"On the unseen test set it scored {best['accuracy'] * 100:.2f}%."
+            f"{detail} It is therefore used for the final prediction."
+        )
+    else:
+        final_text = (
+            f"Out of {total} algorithms, {BEST_NAME} scored the highest "
+            f"accuracy ({best['accuracy'] * 100:.2f}%) on the test set."
+            f"{detail} It is therefore used for the final prediction."
+        )
     callout(final_text, "success", f"Final result: {BEST_NAME} selected")
 
 
@@ -1519,6 +1718,20 @@ def render_comparison(show_metric_chart=False):
 # =========================================================
 
 with st.sidebar:
+    st.radio("Language / भाषा", ["English", "हिन्दी"],
+             horizontal=True, key="lang")
+
+    hi = st.session_state.get("lang") == "हिन्दी"
+    st.link_button(
+        "🏥 पास के हृदय अस्पताल खोजें" if hi else "🏥 Find nearby heart hospitals",
+        "https://www.google.com/maps/search/?api=1&query=heart+hospitals+near+me",
+        type="primary",
+    )
+    st.markdown(
+        "🚑 **आपातकाल में 112 पर कॉल करें**" if hi
+        else "🚑 **Emergency: call 112**"
+    )
+
     render("""
     <div class="brand">
         <div class="brand-mark">
@@ -1552,10 +1765,13 @@ with st.sidebar:
     model_text, model_css = (
         ("Loaded", "s-ok") if model is not None else ("Unavailable", "s-warn")
     )
-    algo_text, algo_css = (
-        (f"{len(ALL_MODELS)} loaded", "s-ok") if ALL_MODELS
-        else ("Not trained", "s-warn")
-    )
+    _expected = len(COMPARISON["results"]) if COMPARISON else 0
+    if ALL_MODELS and len(ALL_MODELS) == _expected:
+        algo_text, algo_css = f"{len(ALL_MODELS)} loaded", "s-ok"
+    elif ALL_MODELS:
+        algo_text, algo_css = f"{len(ALL_MODELS)} of {_expected} loaded", "s-warn"
+    else:
+        algo_text, algo_css = "Not trained", "s-warn"
     data_text, data_css = (
         ("Found", "s-ok") if DATASET_PATH.exists() else ("Not found", "s-off")
     )
@@ -1594,8 +1810,9 @@ def page_dashboard():
         <h1>Cardiac Risk Assessment &mdash; Multi-Algorithm Platform</h1>
         <p>
             Nine machine-learning algorithms are trained on the same data and
-            compared by accuracy. The best-performing algorithm is selected
-            automatically and used for the final prediction. Every figure on
+            compared with k-fold cross-validation and held-out test metrics.
+            The best-performing algorithm is selected automatically and used
+            for the final prediction. Every figure on
             this dashboard comes from your trained models, your saved scaler
             or your dataset, and is marked as unavailable when it cannot be
             verified.
@@ -1650,7 +1867,7 @@ def page_dashboard():
 
     section_head(
         "Algorithm comparison",
-        "All algorithms ranked by accuracy; the best one gives the final result."
+        "All algorithms ranked by cross-validated accuracy; the best one gives the final result."
     )
     render_comparison()
 
@@ -1664,11 +1881,21 @@ def page_dashboard():
         chip("Loaded", "ok") if model is not None else chip("Not found", "bad"),
         f"{MODEL_NAME or 'n/a'} ({MODEL_PATH})"
     ])
-    rows.append([
-        "All algorithms",
-        chip(f"{len(ALL_MODELS)} loaded", "ok") if ALL_MODELS else chip("Not trained", "warn"),
-        str(ALL_MODELS_DIR)
-    ])
+    _expected = len(COMPARISON["results"]) if COMPARISON else 0
+    if ALL_MODELS and len(ALL_MODELS) == _expected:
+        rows.append([
+            "All algorithms", chip(f"{len(ALL_MODELS)} loaded", "ok"),
+            str(ALL_MODELS_DIR)
+        ])
+    elif ALL_MODELS:
+        _missing = ", ".join(f["model"] for f in MODEL_LOAD_FAILURES) or "unknown"
+        rows.append([
+            "All algorithms",
+            chip(f"{len(ALL_MODELS)} of {_expected} loaded", "warn"),
+            f"Not loaded: {_missing}. See the Algorithm comparison section."
+        ])
+    else:
+        rows.append(["All algorithms", chip("Not trained", "warn"), str(ALL_MODELS_DIR)])
     rows.append([
         "Scaler",
         chip("Loaded", "ok") if scaler is not None else chip("Not found", "bad"),
@@ -1928,7 +2155,12 @@ def render_result(result):
         else:
             kpi("Class 0 probability", "Unavailable", "This model has no predict_proba", "na")
     with k4:
-        kpi("Final model", result["model_name"], "Highest accuracy among all algorithms", "text")
+        kpi(
+            "Final model", result["model_name"],
+            "Selected by cross-validation" if cv_available()
+            else "Highest accuracy among all algorithms",
+            "text"
+        )
 
     # -------------------------------------------------
     # ALL ALGORITHMS ON THIS INPUT
@@ -2869,6 +3101,12 @@ def page_assistant():
 
     emergency_keywords = [
         "heart attack",
+        "दिल का दौरा",
+        "हार्ट अटैक",
+        "सीने में दर्द",
+        "सीने में तेज दर्द",
+        "सांस नहीं",
+        "साँस नहीं",
         "cardiac arrest",
         "severe chest pain",
         "chest pain right now",
@@ -2936,6 +3174,7 @@ Safety rules:
 - For serious symptoms, recommend professional medical evaluation.
 - For emergency symptoms, advise immediate emergency care.
 - Use simple language.
+- {i18n.reply_rule()}
 - Answer the user's question directly.
 - If the question is unrelated to health, politely explain
   that HeartAI focuses on health education.
@@ -3065,6 +3304,281 @@ def page_team():
 
 
 # =========================================================
+# HOW IT WAS TESTED PAGE
+# =========================================================
+
+def page_testing():
+
+    page_header(
+        "How It Was Tested",
+        "How the nine algorithms were compared and checked: k-fold "
+        "cross-validation, data-leakage checks, precision-recall curves and "
+        "model-loading status. Every value on this page is read from "
+        "models/model_comparison.json, which train_model.py writes."
+    )
+
+    if not COMPARISON:
+        callout(
+            "Run 'python train_model.py' to train all algorithms and create "
+            "models/model_comparison.json.",
+            "warning",
+            "No test results yet"
+        )
+        disclaimer()
+        return
+
+    results = COMPARISON["results"]
+    ranked = ranked_results()
+    checks = COMPARISON.get("data_checks")
+    folds = COMPARISON.get("cv_folds")
+    use_cv = cv_available()
+    n_train = COMPARISON.get("n_train")
+    n_test = COMPARISON.get("n_test")
+    total = (n_train + n_test) if (n_train is not None and n_test is not None) else None
+
+    # ---------------- 1. protocol ----------------
+    section_head("1. Testing protocol", "The same steps were applied to every algorithm.")
+    html_table(
+        ["Step", "Detail"],
+        [
+            ["Records used", fmt_count(total)],
+            [
+                "Train / test split",
+                f"{fmt_count(n_train)} / {fmt_count(n_test)} "
+                f"(test size {COMPARISON.get('test_size', 'n/a')}, "
+                f"random_state {COMPARISON.get('random_state', 'n/a')})"
+            ],
+            ["Scaling", "StandardScaler fitted on the training split only"],
+            [
+                "Cross-validation",
+                f"Stratified {folds}-fold on the training split; the scaler is "
+                "re-fitted inside every fold"
+                if use_cv else
+                "Not available. Re-run train_model.py (new version)."
+            ],
+            [
+                "Ranking rule",
+                "Mean cross-validated accuracy; test accuracy, F1 and ROC-AUC "
+                "only break ties"
+                if use_cv else
+                "Test accuracy; F1 and ROC-AUC break ties"
+            ],
+            [
+                "Test split",
+                "Used once to report final metrics. It does not choose between "
+                "algorithms whose cross-validation scores differ."
+            ],
+            ["Trained at", str(COMPARISON.get("trained_at", "n/a"))],
+        ]
+    )
+
+    # ---------------- 2. k-fold ----------------
+    section_head(
+        "2. K-fold cross-validation",
+        "Shows whether an algorithm is good in general or only on one lucky split."
+    )
+    if use_cv:
+        callout(
+            "The training data is divided into k parts (folds). Each "
+            "algorithm is trained on k-1 folds and validated on the remaining "
+            "fold, and this is repeated k times. The mean is the typical "
+            "accuracy; the standard deviation shows how much it changes from "
+            "fold to fold. A small standard deviation means the result does "
+            "not depend on one particular split.",
+            "info",
+            "How k-fold cross-validation works"
+        )
+        show_chart(cv_figure())
+
+        n_folds = len(results[0]["cv_scores"])
+        html_table(
+            ["Algorithm"] + [f"Fold {i + 1}" for i in range(n_folds)]
+            + ["Mean", "Std. dev. (points)"],
+            [
+                [r["model"]]
+                + [fmt_pct(s, 2) for s in r["cv_scores"]]
+                + [fmt_pct(r["cv_mean"], 2), f"{r['cv_std'] * 100:.2f}"]
+                for r in ranked
+            ],
+            numeric_columns=tuple(range(1, n_folds + 3))
+        )
+
+        if len(ranked) > 1:
+            top, second = ranked[0], ranked[1]
+            gap = (top["cv_mean"] - second["cv_mean"]) * 100
+            spread = max(top["cv_std"], second["cv_std"]) * 100
+            if gap < spread:
+                callout(
+                    f"The top two algorithms ({top['model']} and "
+                    f"{second['model']}) differ by {gap:.2f} percentage points, "
+                    f"which is smaller than the fold-to-fold spread "
+                    f"({spread:.2f} points). Treat them as practically tied; "
+                    "the ranking between them could change on another split.",
+                    "warning",
+                    "Close result"
+                )
+            else:
+                callout(
+                    f"The top algorithm ({top['model']}) leads the runner-up "
+                    f"({second['model']}) by {gap:.2f} percentage points, which "
+                    f"is larger than the fold-to-fold spread ({spread:.2f} "
+                    "points), so the lead is unlikely to be luck of the split.",
+                    "success",
+                    "Clear lead"
+                )
+    else:
+        callout(
+            "This comparison file has no cross-validation scores. Re-run "
+            "'python train_model.py' (new version) to compute them.",
+            "warning",
+            "Cross-validation not available"
+        )
+
+    # ---------------- 3. data checks ----------------
+    section_head(
+        "3. Data quality and leakage checks",
+        "Checks whether test accuracy could be inflated by repeated records."
+    )
+    if checks:
+        pct = checks["test_rows_identical_to_train_pct"] * 100
+        identical = checks["test_rows_identical_to_train"]
+        counts = checks.get("class_counts", {})
+
+        def class_text(group):
+            data = counts.get(group, {})
+            tot = sum(data.values()) or 1
+            return ", ".join(
+                f"class {k}: {v:,} ({v / tot * 100:.1f}%)"
+                for k, v in sorted(data.items())
+            ) or "n/a"
+
+        html_table(
+            ["Check", "Result"],
+            [
+                ["Records in dataset", fmt_count(checks["n_records"])],
+                ["Duplicate input rows (all five inputs equal)",
+                 fmt_count(checks["duplicate_input_rows"])],
+                ["Groups with identical inputs but different outcome",
+                 fmt_count(checks["label_conflict_groups"])],
+                ["Test rows identical to a training row",
+                 f"{fmt_count(identical)} ({pct:.2f}%)"],
+                ["Class balance (training split)", class_text("train")],
+                ["Class balance (test split)", class_text("test")],
+            ]
+        )
+
+        if identical == 0:
+            callout(
+                "No test row has exactly the same five input values as a "
+                "training row, so the test accuracy is not inflated by "
+                "repeated records.",
+                "success",
+                "No leakage found"
+            )
+        else:
+            callout(
+                f"{fmt_count(identical)} test rows ({pct:.2f}%) have exactly "
+                "the same five inputs as a training row. A model can score "
+                "such rows by remembering them, so the test accuracy may be "
+                "slightly optimistic. The table below repeats the accuracy "
+                "using only test rows whose inputs were never seen in training.",
+                "warning",
+                "Possible leakage"
+            )
+            unseen_rows = [
+                [
+                    r["model"], fmt_pct(r["accuracy"], 2),
+                    fmt_pct(r.get("accuracy_unseen_inputs"), 2),
+                    (f"{(r['accuracy_unseen_inputs'] - r['accuracy']) * 100:+.2f}"
+                     if r.get("accuracy_unseen_inputs") is not None else "n/a")
+                ]
+                for r in ranked
+            ]
+            html_table(
+                ["Algorithm", "Test accuracy (all rows)",
+                 f"Accuracy on unseen inputs (n = {fmt_count(checks.get('test_rows_unseen'))})",
+                 "Change (points)"],
+                unseen_rows, numeric_columns=(1, 2, 3)
+            )
+
+        if checks["label_conflict_groups"] > 0:
+            callout(
+                f"{fmt_count(checks['label_conflict_groups'])} groups of "
+                "records have identical inputs but different outcomes. No "
+                "model can classify both correctly, which points to label "
+                "noise or to features that do not capture everything that "
+                "matters.",
+                "info",
+                "Conflicting labels"
+            )
+    else:
+        callout(
+            "This comparison file has no data checks. Re-run "
+            "'python train_model.py' (new version) to compute them.",
+            "warning",
+            "Data checks not available"
+        )
+
+    # ---------------- 4. precision-recall ----------------
+    section_head(
+        "4. Precision-recall curves",
+        "How well each algorithm finds sick patients without raising false alarms."
+    )
+    pr_fig = pr_figure()
+    if pr_fig is not None:
+        show_chart(pr_fig)
+        st.caption(
+            "Precision is the share of predicted-positive cases that are truly "
+            "positive; recall is the share of truly positive cases that are "
+            "found. AP (average precision) summarises each curve, and higher "
+            "is better. The dashed line is a classifier that guesses at the "
+            "dataset's positive rate."
+        )
+    else:
+        callout(
+            "This comparison file has no precision-recall data. Re-run "
+            "'python train_model.py' (new version) to compute it.",
+            "warning",
+            "Precision-recall curves not available"
+        )
+
+    # ---------------- 5. model loading ----------------
+    section_head(
+        "5. Model loading status",
+        "Whether every trained algorithm could be loaded on this server."
+    )
+    failed = {f["model"]: f["reason"] for f in MODEL_LOAD_FAILURES}
+    html_table(
+        ["Algorithm", "Status", "Detail"],
+        [
+            [
+                r["model"],
+                chip("Loaded", "ok") if r["model"] in ALL_MODELS
+                else chip("Not loaded", "bad"),
+                r["file"] if r["model"] in ALL_MODELS
+                else failed.get(r["model"], "Unknown reason")
+            ]
+            for r in results
+        ]
+    )
+    render_load_failures()
+
+    # ---------------- 6. limits ----------------
+    section_head("6. Limits of this testing")
+    callout(
+        "All results come from one dataset and one random split seed. Every "
+        "algorithm uses default hyper-parameters, no external or clinical "
+        "validation was done, and probabilities are not calibrated. The "
+        "numbers describe how the models behave on this dataset, not how they "
+        "would perform on real patients.",
+        "info",
+        "Please read before relying on the numbers"
+    )
+
+    disclaimer()
+
+
+# =========================================================
 # ROUTER + FOOTER
 # =========================================================
 
@@ -3076,6 +3590,8 @@ elif page == "Prediction":
     page_prediction()
 elif page == "Analytics":
     page_analytics()
+elif page == "How It Was Tested":
+    page_testing()
 elif page == "AI Assistant":
     page_assistant()
 elif page == "Project Team":
