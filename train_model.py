@@ -1,4 +1,5 @@
 import json
+import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -6,8 +7,10 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 
 from sklearn.base import clone
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.model_selection import (
     StratifiedKFold,
     cross_val_score,
@@ -37,6 +40,9 @@ from sklearn.metrics import (
 )
 from xgboost import XGBClassifier
 
+# Always work from the folder that contains this script.
+os.chdir(Path(__file__).resolve().parent)
+
 # ======================================
 # SETTINGS
 # ======================================
@@ -65,6 +71,7 @@ df = df.drop(
         "last_name", "hospital", "treatment", "treatment_date",
     ],
     axis=1,
+    errors="ignore",
 )
 
 X = df.drop(TARGET, axis=1)
@@ -136,7 +143,8 @@ models = {
     "Decision Tree": DecisionTreeClassifier(random_state=42),
     "Random Forest": RandomForestClassifier(random_state=42),
     "KNN": KNeighborsClassifier(),
-    "SVM": SVC(probability=True, random_state=42),
+    # SVC(probability=True) is deprecated; calibration gives probabilities.
+    "SVM": CalibratedClassifierCV(SVC(random_state=42), ensemble=False),
     "Naive Bayes": GaussianNB(),
     "Gradient Boosting": GradientBoostingClassifier(random_state=42),
     "AdaBoost": AdaBoostClassifier(random_state=42),
@@ -179,7 +187,7 @@ for name, mdl in models.items():
     # validation data during scaling.
     cv_scores = cross_val_score(
         make_pipeline(StandardScaler(), clone(mdl)),
-        X_train, y_train, cv=cv, scoring="accuracy", n_jobs=-1,
+        X_train, y_train, cv=cv, scoring="accuracy",
     )
 
     # Precision-recall curve on the held-out test split.
@@ -248,6 +256,7 @@ with open(MODELS_DIR / "model_comparison.json", "w") as f:
             "trained_at": datetime.now().isoformat(timespec="seconds"),
             "n_train": int(len(X_train)),
             "n_test": int(len(X_test)),
+            "sklearn_version": sklearn.__version__,
             "data_checks": data_checks,
             "results": results,
         },

@@ -1,6 +1,8 @@
 import html as html_lib
 import json
 import os
+import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -816,6 +818,13 @@ div[data-testid="stChatInput"] textarea::placeholder { color: #64748B !important
     margin-bottom: 6px;
 }
 
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] p,
+[data-testid="stSidebar"] [data-testid="stRadio"] [data-testid="stWidgetLabel"] * {
+    color: #E6EDF7 !important;
+}
+
+.stTextInput input::placeholder { color: #64748B !important; opacity: 1; }
+
 @media (max-width: 900px) {
     .block-container { padding: 1rem 1rem 2rem; }
     .hero { padding: 22px 20px; }
@@ -996,6 +1005,38 @@ def safe_div(numerator, denominator):
 # LOAD MODEL, SCALER AND ALL ALGORITHMS
 # =========================================================
 
+def saved_models_usable():
+    """True only if the scaler, the best model and every algorithm listed in
+    the comparison file open with the libraries installed on THIS server."""
+    try:
+        joblib.load(SCALER_PATH)
+        joblib.load(MODEL_PATH)
+        with open(COMPARISON_PATH) as f:
+            results = json.load(f)["results"]
+        for row in results:
+            joblib.load(ALL_MODELS_DIR / row["file"])
+        return len(results) >= 9
+    except Exception:
+        return False
+
+
+@st.cache_resource(show_spinner="Preparing all algorithms (first start only, please wait)...")
+def ensure_models():
+    """Pickle files only work with the library versions that created them.
+    If they are missing or cannot be opened, run train_model.py here so they
+    match this server. Returns an error message, or None on success."""
+    if saved_models_usable():
+        return None
+
+    script = Path(__file__).resolve().parent / "train_model.py"
+    run = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True
+    )
+    if run.returncode != 0:
+        return "Automatic training failed: " + run.stderr.strip()[-600:]
+    return None
+
+
 @st.cache_resource
 def load_model_files():
     if not MODEL_PATH.exists():
@@ -1054,7 +1095,9 @@ def load_all_models(signature):
     return loaded, comparison, failures
 
 
+training_error = ensure_models()
 model, scaler, model_error = load_model_files()
+model_error = training_error or model_error
 
 _comparison_stamp = (
     COMPARISON_PATH.stat().st_mtime if COMPARISON_PATH.exists() else 0
