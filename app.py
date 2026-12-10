@@ -1038,7 +1038,8 @@ def ensure_models():
 
 
 @st.cache_resource
-def load_model_files():
+def load_model_files(signature):
+    """`signature` reloads the files whenever they change on disk."""
     if not MODEL_PATH.exists():
         return None, None, "models/best_model.pkl was not found."
 
@@ -1096,7 +1097,10 @@ def load_all_models(signature):
 
 
 training_error = ensure_models()
-model, scaler, model_error = load_model_files()
+model, scaler, model_error = load_model_files(tuple(
+    p.stat().st_mtime if p.exists() else 0
+    for p in (MODEL_PATH, SCALER_PATH)
+))
 model_error = training_error or model_error
 
 _comparison_stamp = (
