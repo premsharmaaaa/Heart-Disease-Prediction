@@ -3,7 +3,7 @@ numpy
 pandas
 joblib
 plotly
-scikit-learn
+scikit-learn==1.8.0
 xgboost
 matplotlib
 seaborn

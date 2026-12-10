@@ -4,7 +4,7 @@
   "cv_folds": 5,
   "test_size": 0.2,
   "random_state": 42,
-  "trained_at": "2026-12-10T16:23:46",
+  "trained_at": "2026-12-10T16:44:53",
   "n_train": 8000,
   "n_test": 2000,
   "sklearn_version": "1.8.0",
